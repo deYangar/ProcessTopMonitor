@@ -110,6 +110,10 @@ public:
     // throwaway PDH query — independent of the tick-thread query, ~几 ms,
     // only names collected, no values (M4 方案 §4).
     std::vector<std::wstring> EnumerateEngines();
+    // B-3（2026-11-25 审查）：最后一次 Tick 拿到的引擎表（采集停了也保留
+    // ——EnsureStopped/迟停真停不清这份）。设置页 GPU 区块兜底用：冷态
+    // 打开设置页不再依赖 UI 线程临时 PDH 查询（含 60ms 双样本睡眠）
+    std::vector<std::wstring> LastEngtypes() const;
 
 private:
     bool OpenQuery();                  // tick thread (G1)
@@ -131,6 +135,12 @@ private:
     mutable std::mutex m_grade_mutex;
     GpuGrade m_grade = GpuGrade::G3;
     std::wstring m_grade_reason;
+    // B-3（2026-11-25 审查）：最后一份引擎表（tick 写 / UI 读，独立小
+    // mutex 同 C-7 手法；低频路径零成本）。与 m_engtypes 分开——后者是
+    // tick 线程私有缓存，EnsureStopped 生命周期随查询走，这里专门保留
+    // 给设置页兜底
+    mutable std::mutex m_last_eng_mutex;
+    std::vector<std::wstring> m_last_engtypes;
 
     void* m_query = nullptr;                     // PDH_HQUERY
     void* m_cnt_util = nullptr;                  // GPU Engine Utilization Percentage

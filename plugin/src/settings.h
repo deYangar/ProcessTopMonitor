@@ -49,7 +49,7 @@ struct PtSettings {
     int vram_basis = 0;                  // 0=dedicated 1=dedicated+shared
     std::wstring lang = L"auto";   // auto or BCP-47
     bool debug_logs = false;
-    bool crash_dumps = true;       // 崩溃自动保存转储（crash.log/crash.dmp+WER），默认开
+    bool crash_dumps = true;       // 崩溃自动保存转储（WER LocalDumps 登记；crash.log 常开不受它管），默认开
     bool sensor_summary = true;    // 头部条传感器摘要（M6 决策 3=A，默认 true）
 
     // ---- v3 新增（M6 §3.1）----
@@ -220,13 +220,20 @@ inline bool PtSaveSettings(const std::wstring& config_dir, const PtSettings& st)
     if (config_dir.empty()) return false;
     CreateDirectoryW(config_dir.c_str(), nullptr);
     wchar_t path[MAX_PATH];
-    if (swprintf_s(path, MAX_PATH, L"%s\\settings.json", config_dir.c_str()) <= 0) return false;
+    // L-1（2026-11-25 审查）：_TRUNCATE 语义——目录路径 236~237 字符时放
+    // 不下就放弃本次读写；swprintf_s 溢出是 invalid-param failfast（杀
+    // 宿主进程），`<= 0` 检查来不及救，两处同
+    if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\settings.json",
+                     config_dir.c_str()) <= 0)
+        return false;
     // 原子写（A2 治本，「活配置原子写」纪律落实到插件自身代码）：先写
     // 同卷 tmp，fclose 落盘后 MoveFileEx(REPLACE_EXISTING) 原子替换——
     // 任何时刻外部读 settings.json 都是完整旧版或完整新版，杜绝截断
     // 半写形态（2026-11-08 部署事故同族失效）；写失败时原文件保持原样
     wchar_t tmp[MAX_PATH];
-    if (swprintf_s(tmp, MAX_PATH, L"%s\\settings.json.tmp", config_dir.c_str()) <= 0) return false;
+    if (_snwprintf_s(tmp, MAX_PATH, _TRUNCATE, L"%s\\settings.json.tmp",
+                     config_dir.c_str()) <= 0)
+        return false;
     FILE* f = _wfopen(tmp, L"w");
     if (!f) return false;
     // M6 §3.2：schema 固定写 3；新增三键；windows[] 每行只写
@@ -278,7 +285,10 @@ inline bool PtSaveSettings(const std::wstring& config_dir, const PtSettings& st)
 inline bool PtLoadSettings(const std::wstring& config_dir, PtSettings& st) {
     if (config_dir.empty()) return false;
     wchar_t path[MAX_PATH];
-    if (swprintf_s(path, MAX_PATH, L"%s\\settings.json", config_dir.c_str()) <= 0) return false;
+    // L-1（2026-11-25 审查）：同 PtSaveSettings——放不下就当无配置（默认值）
+    if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\settings.json",
+                     config_dir.c_str()) <= 0)
+        return false;
     FILE* f = _wfopen(path, L"r");
     if (!f) return false;
     // B-1 治本（2026-11-10 审查）：读循环到文件尾（上限 64KB）——旧固定

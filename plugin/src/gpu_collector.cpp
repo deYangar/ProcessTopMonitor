@@ -527,6 +527,12 @@ void GpuCollector::Tick(GpuTickData& out,
     // known engtypes (dynamic enumeration, sorted) for the scope UI
     out.known_engtypes.assign(m_engtypes.begin(), m_engtypes.end());
     std::sort(out.known_engtypes.begin(), out.known_engtypes.end());
+    // B-3（2026-11-25 审查）：留档最后一份引擎表（锁内拷贝，十几个字符串，
+    // 1s 一拍）——采集停了设置页还能用，见 LastEngtypes
+    {
+        std::lock_guard<std::mutex> lk(m_last_eng_mutex);
+        m_last_engtypes = out.known_engtypes;
+    }
 
     auto in_scope = [&](const std::wstring& eng) {
         if (cfg.all_engines || eng.empty()) return true;
@@ -712,4 +718,12 @@ std::vector<std::wstring> GpuCollector::EnumerateEngines() {
     }
     if (q) PdhCloseQuery(q);
     return out;
+}
+
+// B-3（2026-11-25 审查）：最后一份引擎表（tick 写 / UI 读，独立小 mutex
+// 同 C-7 手法）。设置页 GPU 区块的兜底数据源，见 plugin_main 的
+// EnumerateGpuEnginesForDialog
+std::vector<std::wstring> GpuCollector::LastEngtypes() const {
+    std::lock_guard<std::mutex> lk(m_last_eng_mutex);
+    return m_last_engtypes;
 }

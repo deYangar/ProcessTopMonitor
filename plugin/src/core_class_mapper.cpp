@@ -11,7 +11,11 @@ static void CcLog(const wchar_t* fmt, ...) {
     wchar_t dir[MAX_PATH] = L"";
     if (!PTM_GetDebugDir(dir, MAX_PATH)) return;
     wchar_t path[MAX_PATH];
-    if (swprintf_s(path, MAX_PATH, L"%s\\core_class.log", dir) <= 0) return;
+    // L-1（2026-11-25 审查）：_TRUNCATE 语义——插件目录路径 221~226 字符时
+    // 最先撞这里（启动必写）。放不下就跳过本条日志；swprintf_s 溢出是
+    // invalid-param failfast，`<= 0` 检查来不及救
+    if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\core_class.log", dir) <= 0)
+        return;
     HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ,
                            nullptr, OPEN_ALWAYS, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;

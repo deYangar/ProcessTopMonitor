@@ -158,11 +158,12 @@ ProcessTopMonitor/
       └── debug/
           ├── werdumps/            ← WER 转储目录（崩溃转储开启时自动注册）
           ├── etw_file.log         ← ETW 磁盘 IO 采集诊断（调试日志开启后生成）
-          ├── crash.log            ← 崩溃日志（仅崩溃时生成）
-          └── crash.dmp            ← 崩溃转储（仅崩溃时生成）
+          └── crash.log            ← 崩溃日志（仅崩溃时生成）
   ```
-- **崩溃日志不受开关控制**：crash.log / crash.dmp / werdumps 仅在崩溃时写入，平时不产生文件，保持始终启用以便排查闪退
-- **遇到闪退时**：把 `debug/` 目录（含 crash.log、werdumps 下的 .dmp）连同 DLL 版本一起反馈即可定位
+- **崩溃日志不受开关控制**：crash.log / werdumps 仅在崩溃时写入，平时不产生文件；crash.log 始终启用以便排查闪退，werdumps 随「崩溃时自动保存转储」开关生效
+- **遇到闪退时**：把 `debug/` 目录（含 crash.log、werdumps 下的 .dmp）连同 DLL 版本一起反馈即可定位。TrafficMonitor 自带的崩溃处理不受插件影响：崩溃时会弹出提示，并把主程序自己的转储保存到 `%TEMP%\日期时间_TrafficMonitor.exe.dmp`（路径见崩溃提示）
+- **权限说明**：崩溃转储的系统登记写在注册表（需要管理员权限）。非管理员运行时开启/关闭开关会弹提示说明「本次未能生效」，此时以管理员身份运行一次 TrafficMonitor 再拨一次开关即可
+- **卸载残留**：删除插件前先把「崩溃时自动保存转储」关掉（以管理员身份运行），登记会一并撤销；若插件已直接删除，登记会残留在注册表 `HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\TrafficMonitor.exe`（DumpFolder 指向已不存在的插件目录），手工删除该键下的 `DumpFolder`/`DumpType`/`DumpCount` 三个值即可清理
 
 ## 许可证
 

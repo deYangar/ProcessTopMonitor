@@ -636,6 +636,10 @@ LRESULT CALLBACK WindowManager::WatchdogProc(HWND hwnd, UINT msg, WPARAM wp, LPA
         CProcessTopPlugin::Instance().SaveSettingsIfDirty();
         EtwFileCollector::SetDebugLogs(
             CProcessTopPlugin::Instance().m_settings.debug_logs);
+        // 「退出前先停」安装驱动（PNM issue #20；plugin_main.cpp ExitWatch
+        // 块）：本窗就是现成的 UI 线程 1s 心跳，不再另建隐形窗口。已装上
+        // 时内部纳秒级短路；装不上（类名对不上/不在属主线程）每秒重试
+        CProcessTopPlugin::Instance().TryArmExitWatch();
         return 0;
     }
     if (msg == WM_PTM_TICK_SYNC) {

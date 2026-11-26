@@ -100,25 +100,44 @@ static void PtEnableCSwitchGroupMask(TRACEHANDLE session) {
 }
 
 EtwFileCollector::~EtwFileCollector() {
-    // A4：静态析构（DLL 卸载链）在 ExitProcess 杀线程之后跑——完整
-    // Stop() 的 SetStatus/join 可能踩被弃的锁；卸载路径走尽力而为停
+    // A4 + X-3 注释治本（2026-11-25 审查）：TM 卸载 = FreeLibrary 正序卸载
+    //（exit() → ~CPluginManager → FreeLibrary → 静态析构），此时其它线程
+    // 还活着、loader lock 在手——完整 Stop() 的 join/ControlTraceW 不安全
+    // （等活线程在 DllMain 语境 = 挂死风险）；卸载路径走尽力而为停
+    //（零锁零 join 零解锁，见 StopForUnload）。「ExitProcess 已杀线程」
+    // 的反序卸载语境在 TM 上走不到（reserved != NULL 才是），此处
+    // g_shutting_down 恒为 true（DllMain 已置）
     if (g_shutting_down) StopForUnload();
     else Stop();
 }
 
 void EtwFileCollector::LogLine(const wchar_t* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    LogLineV(fmt, ap);
+    va_end(ap);
+}
+
+// Public logging seam（plugin_main 的「退出前先停」块用），同 LogLine
+void EtwFileCollector::LogNote(const wchar_t* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    LogLineV(fmt, ap);
+    va_end(ap);
+}
+
+void EtwFileCollector::LogLineV(const wchar_t* fmt, va_list ap) {
     if (!s_debug_logs.load()) return;
     wchar_t dir[MAX_PATH] = L"";
     if (!PTM_GetDebugDir(dir, MAX_PATH)) return;
     wchar_t path[MAX_PATH];
-    if (swprintf_s(path, MAX_PATH, L"%s\\etw_file.log", dir) <= 0) return;
+    // L-1 同族（2026-11-25 审查）：目录路径过深（>238）时放不下就跳过本
+    // 条日志——swprintf_s 溢出是 invalid-param failfast，`<= 0` 来不及救
+    if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\etw_file.log", dir) <= 0)
+        return;
     HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ,
                            nullptr, OPEN_ALWAYS, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     wchar_t line[512];
-    va_list ap; va_start(ap, fmt);
     int n = _vsnwprintf_s(line, 512, _TRUNCATE, fmt, ap);
-    va_end(ap);
     if (n > 0) {
         DWORD w = 0;
         WriteFile(h, line, (DWORD)wcslen(line) * sizeof(wchar_t), &w, nullptr);
@@ -264,29 +283,71 @@ void EtwFileCollector::Stop() {
     //（C-2：三发全上，见 PtUnlockConsumer）
     PtUnlockConsumer();
     // 收尸协调（并发 join 同一 std::thread 是 UB）：reaper 在就等它完成
-    // （它已把 m_thread join 掉）；没有 reaper 才由本线程直接等+join
+    // （它已把 m_thread join 掉）；没有 reaper 才由本线程直接等+join。
+    // X-2①（2026-11-25 审查）：等待有界——3s 等不到消费者就不再 join
+    //（detach 后 m_running 的真相交给消费者自己：它退出时在 ConsumerLoop
+    // 尾部置 false）。旧实现 join 无上限，「退出前先收」的主线程等待上限
+    //（6s）因此必须大于这里的 3s + join 余量，两侧对齐后超时赛跑才到不了
+    bool consumer_left_behind = false;
     if (m_reaper.joinable()) {
         try { m_reaper.join(); } catch (...) { m_reaper.detach(); }
     } else if (m_thread.joinable()) {
         for (int i = 0; i < 30 && m_running.load(); i++) Sleep(100);
         if (m_thread.joinable()) {
-            try { m_thread.join(); } catch (...) { m_thread.detach(); }
+            if (m_running.load()) {
+                m_thread.detach();   // 3s 未退：放弃 join，不无限等
+                consumer_left_behind = true;
+            } else {
+                try { m_thread.join(); } catch (...) { m_thread.detach(); }
+            }
         }
     }
-    m_running = false;
+    if (!consumer_left_behind) m_running = false;
     SetStatus(FileIoGrade::Off, L"");
 }
 
 void EtwFileCollector::StopForUnload() {
-    // DllMain PROCESS_DETACH / 静态析构路径（A4）：零锁零 join。ExitProcess
-    // 已终止其它线程——消费者/reaper 的执行体已死，joinable 的
-    // std::thread 对象若原样析构会 std::terminate（joinable 析构=杀宿主），
-    // 对已死线程 detach 立即返回、对象进入安全态。m_own_session_handle/
-    // m_cur_consumer 是尽力读（消费者线程写，无同步）——读到哪个分支都
-    // 只是「发一次停信号/关一次句柄」，进程退出语境下足够。C-2：三发
-    // 全上（幂等）；不拿生命周期锁（DllMain 零锁纪律，A4）
+    // Win8+ 进程退出（DllMain DETACH，reserved != NULL，见
+    // g_ptm_exit_threads_dead）：一个会话都不停，只解除线程关联。此时其它
+    // 线程已被 ExitProcess 结束、晚于本 DLL 初始化的系统模块都已卸载，
+    // ControlTraceW(STOP) 的系统信息采集（显卡、网卡、磁盘、服务……）会
+    // 调进已卸载模块——Windows 10 上走到「网卡」那项调进 dhcpcsvc6（堆
+    // 句柄已被自己的卸载清零），每次托盘退出必崩、每次留一份 WER 转储
+    // （PNM issue #20 实锤，转储逐帧一致）。本函数原有的 PtUnlockConsumer
+    // 三发里两发是 ControlTraceW，正是这条链；正常的手动退出走的是「退
+    // 出前先停」（plugin_main.cpp 的 ExitWatchProc），到不了这里。走到这
+    // 里 = 没赶上（TM 主窗没找到、没走主窗关闭消息就退了）。会话留着，
+    // 两害相权：崩 / 留一个会话，取后者——自建 PTMFileIoSession 由下次
+    // 启动的 StartTrace 撞 ALREADY_EXISTS 按名停掉重起（既有接管逻辑）。
+    if (g_ptm_exit_threads_dead) {
+        m_stop = true;
+        if (m_own_session) {
+            LogLine(L"process exit without early stop: session '%s' left running (next start reclaims it)",
+                    kSessionName);
+            m_own_session = false;       // 之后任何一次 Stop 都不再碰会话
+            m_own_session_handle = 0;
+        }
+        if (m_reaper.joinable()) m_reaper.detach();   // 线程已死：不等待，
+        if (m_thread.joinable()) m_thread.detach();   // 但必须解除关联
+        return;
+    }
+    // FreeLibrary 卸载分支（DllMain DETACH 的 reserved == NULL；TM 上唯一
+    // 会走的分支，见 DllMain/utils.h 的 X-3 注释，2026-11-25 审查）：零锁
+    // 零 join，而且**不要解锁消费者**。X-3 治本：正常退出已被「退出前先
+    // 收」（plugin_main.cpp ExitCollect，WM_CLOSE 挂点）接走，到这里的是
+    // 「监听没装上 / 没赶上」的窄窗口——此时消费者多半阻塞在 ProcessTrace
+    // 内核调用里，PtUnlockConsumer 三发会唤醒它在即将解除映射的代码页里
+    // 跑收尾（ProcessTrace 返回后还有 CloseTrace、停会话，一次 ControlTraceW
+    // 几百 ms，必撞空）；让它留在内核里，等 TM 退出链尾部的 ExitProcess
+    // 整体回收（内核杀线程不会再返回用户态）。会话不关：自建
+    // PTMFileIoSession 由下次启动的 StartTrace 撞 ALREADY_EXISTS 按名停掉
+    // 重起（既有接管逻辑）。C-2 的三发解锁从此只服务 Stop/StopAsync 这两个
+    // 进程完好的路径。
+    // m_own_session_handle/m_cur_consumer 是尽力读——本分支根本不读它们。
+    // joinable 的 std::thread 对象必须 detach（joinable 析构 = std::terminate
+    // 杀宿主）；对已退出线程 detach 立即返回，对活线程 detach 解除关联后
+    // 随进程退出整体回收
     m_stop = true;
-    PtUnlockConsumer();
     if (m_reaper.joinable()) m_reaper.detach();
     if (m_thread.joinable()) m_thread.detach();
 }
@@ -683,7 +744,11 @@ void EtwFileCollector::OnSampleOrSwitch(PEVENT_RECORD rec) {
 }
 
 void WINAPI EtwFileCollector::EventCallback(PEVENT_RECORD rec) {
-    if (s_self) s_self->OnEvent(rec);
+    // g_shutting_down 在 DllMain 第一行置位。退出路径把消费线程 detach 的
+    // 前提是「线程已被系统先结束」——这个前提在 Win10 19045 / Win11 26300
+    // 有转储实证，Win8/8.1 没有。万一某个版本上线程多活一瞬，回调会去碰
+    // 正在收尾的数据结构（PNM issue #20 同款兜底）：置位后什么都不碰。
+    if (s_self && !g_shutting_down) s_self->OnEvent(rec);
 }
 
 void EtwFileCollector::OnEvent(PEVENT_RECORD rec) {

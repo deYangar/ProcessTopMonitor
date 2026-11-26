@@ -94,13 +94,18 @@ public:
     // Attempt A (Win8+) or B (Win7). Returns the achieved grade; never
     // blocks the caller for long (consumer thread does the session work).
     FileIoGrade Start();
+    // 完整停：同步等消费者退出。等待有界（3s 等不到就不再 join，X-2①
+    // 2026-11-25 审查）——「退出前先收」的主线程等待上限（6s）必须大于
+    // 本上限，两侧对齐后超时赛跑才到不了
     void Stop();
-    // DllMain PROCESS_DETACH 专用「尽力而为停」（A4，2026-11-08 审查）：
-    // ExitProcess 先杀其它线程再进 DETACH——消费者/reaper 若死在持
-    // m_status_mutex 的半路，完整 Stop() 的 SetStatus/join 会在 DllMain
-    // 里永久等一把被弃的锁（TM 退出挂死）或被 3s 等待拖住。此路径只
-    // 发停信号 + 解锁 ProcessTrace（停会话/CloseTrace），线程对象 detach
-    // 后随进程退出整体回收，全程零锁零等待
+    // DllMain PROCESS_DETACH 专用「尽力而为停」（A4，2026-11-08 审查）。
+    // X-3 注释治本（2026-11-25 审查）：FreeLibrary 卸载（reserved ==
+    // NULL）在 TM 上是常走分支（exit() → ~CPluginManager），但正常退出
+    // 已被「退出前先收」接走，到这里是「没装上/没赶上」的窄窗口——
+    // 不解锁消费者（让它留在 ProcessTrace 内核调用里等 ExitProcess 整体
+    // 回收，而不是唤醒它跑已卸载的收尾代码）、不停会话（留给下次启动
+    // 按名接管），全程零锁零等待。g_ptm_exit_threads_dead 分支（反序
+    // 卸载语境，TM 上走不到）见函数内注释
     void StopForUnload();
     // Async stop (tick thread, 问题①B)：只发停信号 + 解锁 ProcessTrace，
     // join/收尾交给一次性收尸线程——tick 线程绝不同步等 3s（旧 Stop 的
@@ -130,6 +135,10 @@ public:
     static void SetDebugLogs(bool on) { s_debug_logs.store(on); }
     static bool DebugLogs() { return s_debug_logs.load(); }
     static std::atomic<bool> s_debug_logs;
+
+    // Public logging seam（「退出前先停」块用，PNM EtwCapture::LogNote 同位）；
+    // debug_logs 关闭时空操作，零锁纯 Win32，退出语境安全
+    void LogNote(const wchar_t* fmt, ...);
 
     // ---- 核型样本通道（方案 §4）----
     // 分类表注入（Start 前一次；nullptr/同构 = 通道静默，仅 FileIo）
@@ -166,6 +175,7 @@ private:
     void DoHandoffLocked();
     void SetStatus(FileIoGrade g, const wchar_t* why);
     void LogLine(const wchar_t* fmt, ...);
+    void LogLineV(const wchar_t* fmt, va_list ap);
     void QueryEventsLost();
     // 闲机 handoff 治本（2026-11-09 发现）：深 C-state 闲机上 timer 类
     // 内核事件（SampledProfile/CSwitch）近乎停摆，缓冲填不满也不按

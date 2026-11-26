@@ -59,26 +59,41 @@ public:
     ~CProcessTopPlugin();
 
     // DllMain DLL_PROCESS_DETACH: stop the timer + ETW consumer thread
-    // before unload (private members; this wrapper is the public seam)
-    void ShutdownForDllUnload() {
+    // before unload (private members; this wrapper is the public seam).
+    // free_library = (reserved == NULL)。X-3 注释治本（2026-11-25 审查 §〇）：
+    // TM 卸载插件恒为这条路——main 返回 → exit() → ~CTrafficMonitorApp →
+    // ~CPluginManager → FreeLibrary，DllMain 到来时 tick/ETW/UI 线程全部
+    // 活着；「进程退出反序卸载」（reserved != NULL，ExitProcess 已杀其它
+    // 线程）在 TM 上从来走不到。X-1 治本后正常退出已由「退出前先收」
+    // （ExitCollect，WM_CLOSE 挂点）把在飞 tick / ETW / GPU 全部收完，这里
+    // 只剩「没装上 / 没赶上」的兜底收尾，能少跑就少跑
+    void ShutdownForDllUnload(bool free_library) {
         // C-5 治本（2026-11-10 审查）：DllMain 零等待——wait=true 的
-        // 同步等回调（INVALID_HANDLE_VALUE）在两场景有理论风险：
-        // ① ExitProcess 路径：其它线程已被杀，timer 回调若正被杀在
-        //   中途，「等回调完成」行为未定义 → TM 退出挂死；
-        // ② FreeLibrary 路径：DllMain 持 loader lock 等回调，回调内
-        //   PDH 首次 collect 惰性加载 perfgpu.dll 需要 loader lock
-        //   → 互等死锁。降级异步删除（回调最多再飞一拍），进程退出由
-        //   系统整体回收；RefreshTick 入口新加的 g_shutting_down 短路
-        //   兜底「DLL 尚未解除映射但已标记停机」窗口内进场的回调
+        // 同步等回调在 DllMain（持 loader lock）里有互等风险（回调内
+        // PDH 首次 collect 惰性加载 perfgpu.dll 需要 loader lock）。
+        // 正常退出的同步收尾已前移到 ExitCollect（进程完好、无 loader
+        // lock）；这里的异步删除只兜「没赶上」的窗口，RefreshTick 入口
+        // 的 g_shutting_down 短路兜底「尚未解除映射但已标记停机」窗口
         StopRefreshTimer(false);
         StopKickTimer(false);
-        // A4：DllMain 路径走「尽力而为停」——ExitProcess 已杀其它线程，
-        // 完整 Stop 的 SetStatus/join 可能等一把被弃的锁（TM 退出挂死）
+        // A4：DllMain 路径走「尽力而为停」——Stop 的 SetStatus/join
+        // 在 DllMain 里零锁零等待，见 StopForUnload（X-3 治本后
+        // FreeLibrary 分支不再解锁消费者：让它留在 ProcessTrace 内核
+        // 调用里等 ExitProcess 整体回收，而不是唤醒它跑已卸载的收尾）
         m_etw.StopForUnload();
         m_gpu.EnsureStopped();
         // 锚窗子类化还原：TM 主窗通常活得比本 DLL 久，留着 AnchorProc
         // 会在 DLL 卸载后炸宿主（PNM 同款纪律）
         WindowManager::Instance().DetachAnchorTracker();
+        // X-5（2026-11-25 审查）：VEH 摘除是最后一步——DLL 自己的代码
+        // 跑完之前钩子都在，收尾期间（停会话、关 PDH 句柄）的异常仍进
+        // crash.log；摘除之后只剩静态析构。free_library 分支摘（代码页
+        // 即将解除映射，不摘 = first-chance 异常分发跳进消失的代码页，
+        // pid 33228 退出 dump 实锤）；reserved != NULL 的进程退出分支
+        // 不摘（TM 上到不了，防御保留）。未处理异常过滤器本插件不占，
+        // invalid-param 的槽在本 DLL 自己的 CRT 里随映像消失，两者都
+        // 无需还原（9556584 的「还原旧值」依赖反序卸载，2026-11-25 已撤）
+        UninstallCrashHandlers(free_library);
     }
 
     // ---- UI thread entry points (called from the top-list window) ----
@@ -127,10 +142,34 @@ public:
         KickRefreshTick();
         return m_etw.Grade();
     }
-    void GetIoStatusForDialog(wchar_t* out, size_t cap);           // 档位文案 + 丢事件
-    // 崩溃诊断开关（设置页）：旗标 + WER LocalDumps 注册/撤销即时生效
-    void SetCrashDumps(bool on);
-    bool CrashDumpsEnabled();
+    void GetIoStatusForDialog(wchar_t* out, size_t cap);           // 档位文案 + 中文原因
+    // 崩溃诊断开关（设置页）：WER LocalDumps 注册/撤销即时生效。
+    // hint_parent 非空 = 用户刚在设置窗里操作的：登记写不进去（开启方向，
+    // 非提权写不了 HKLM）或删不掉（关闭方向）就弹一次提示，不静默吞掉
+    //（PNM issue #20 同款）。B-2（2026-11-25 审查）：开启方向的提示补齐，
+    // 原先只有关闭方向有
+    void SetCrashDumps(bool on, void* hint_parent = nullptr);
+
+    // ---- 「退出前先停」ETW 会话 + 退出前先收（PNM issue #20 平移 + X-1
+    // 治本，2026-11-25 审查）----
+    // TM 的手动退出最后都走主窗 WM_CLOSE。在 TM 主窗上装 comctl32 子类，
+    // 收到 WM_CLOSE 先做一轮「退出前先收」再放行 DefSubclassProc：停刷新/
+    // 补拍 timer 并等在飞的一拍收尾（X-1：DllMain 不再有在飞回调可跑进
+    // 已解除映射的代码）→ 停 ETW 会话（工作线程，主线程等待上限大于
+    // Stop() 自身上限，X-2）→ 停 GPU → 脏设置落盘（B-1）→ 放行。
+    // ControlTraceW(STOP) 只在进程完好时发出，退出阶段（DllMain）零
+    // ControlTraceW，正常退出不再被系统记成崩溃。安装由 watchdog 窗的
+    // 1s 心跳驱动（window_manager.cpp，UI 线程），装上即停。
+    void TryArmExitWatch();                             // UI 线程上试装
+    void RemoveExitWatch();                             // 卸载前摘掉监听
+    void StopEtwForExit();                              // WM_CLOSE：先收再放行
+    // L-3（2026-11-26 补测修正）：关机/注销两步走。WM_QUERYENDSESSION 只是
+    // 系统在询问，关机可能被取消——只落盘；WM_ENDSESSION（wParam 非零）
+    // 才是会话确实要结束，届时才停定时器 / 采集（同 ExitCollect，等待上限
+    // 压到 1.5s）。停早了，关机被取消后 TM 还在跑而本插件已不再刷新
+    void OnSessionEnding();                             // WM_ENDSESSION：先收，等系统结束进程
+    void FlushDirtySettings();                          // WM_QUERYENDSESSION：只落盘
+    static unsigned __stdcall EtwEarlyStopThread(void* param);
 
     // ---- M6 hover 状态机 + pin（UI 线程；§4.3.2 状态字段照 PNM 命名）----
     bool GroupPinned() const { return m_group_pinned; }
@@ -198,6 +237,13 @@ private:
     // 设置页「重试」请求（C-1/P-3，2026-11-10 审查）：UI 置位 + Kick，
     // tick 线程 RefreshTick 2c 段消费执行 m_etw.Start()
     std::atomic<bool> m_io_retry_requested{false};
+    // 「退出前先停/先收」状态（ExitWatchProc 写，RefreshTick 读）：WM_CLOSE
+    // 触发过一次收尾后不再重启会话（X-4 治本，2026-11-25 审查）——TM 主窗
+    // WM_CLOSE 之后没有「取消退出」这条路（OnClose 恒退出），旧 3s 抑制窗
+    // 一过会把会话重新起来，退出流程一长（存配置/备份流量历史/磁盘慢）就
+    // 白起一个会话留给 DllMain 兜底。单向锁存与 StopEtwForExit 的幂等位是
+    // 同一个标志；refresh timer 已被 ExitCollect 停掉，此标志只是兜底
+    std::atomic<bool> m_etw_exit_stop_started{false};
     HANDLE m_refresh_timer = nullptr;
     bool m_refresh_timer_ok = false;
     HANDLE m_kick_timer = nullptr;   // 方案一：one-shot 补拍 timer（复用式，
@@ -218,6 +264,12 @@ private:
     void InitOnce(const wchar_t* cfg_base);
     void EnsureInitialized();
     void InitCrashHandlers();
+    void UninstallCrashHandlers(bool free_library);   // DllMain DETACH：仅显式卸载时摘 VEH
+    // 退出前先收（X-1/X-2/B-1，2026-11-25 审查）：UI 线程（ExitWatchProc
+    // 的 WM_CLOSE / WM_ENDSESSION 上下文，进程完好、不持 loader lock）。
+    // etw_wait_ms 是停 ETW 工作线程的等待上限，必须大于 Stop() 自身上限
+    //（等 3s + join 余量）——丢下还在跑的停会话线程，FreeLibrary 后必崩
+    void ExitCollect(DWORD etw_wait_ms);
     void RefreshTick();
     static void CALLBACK RefreshTimerProc(void* param, BOOLEAN timer_or_wait);
     void StartRefreshTimer();

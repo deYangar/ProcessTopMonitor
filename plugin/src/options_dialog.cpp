@@ -71,6 +71,7 @@ struct PtDlgState {
     bool snap_popup_topmost = true, snap_popup_click_through = false;
     int preview_color = -1;   // 预览实例当前颜色模式（变化时置双底脏）
     ULONGLONG retry_tick = 0; // IO 重试请求发出时刻（轮询刷新计时用，C-1/P-3）
+    int wheel_carry = 0;      // 滚轮不足一档的余量（U-2：高分辨率滚轮/触控板）
     // 滚动与锚点重排（issue #2 方案 A+D，2026-11-19）
     int content_h = 0;             // 滚动内容总高（基线坐标，按钮行上缘+余量）
     int y_off = 0;                 // 当前垂直滚动偏移（0=顶部）
@@ -211,8 +212,10 @@ int PtAnchorOf(HWND ctrl, int ctrl_w) {
         id == IDC_COLOR_CBO)
         return PA_RIGHT;
     if (id == IDC_IO_STATUS) return PA_STRETCH;
-    wchar_t cls[16];
-    if (GetClassNameW(ctrl, cls, 16) && wcscmp(cls, L"STATIC") == 0 &&
+    // C-1（2026-11-25 审查）：32 够装 msctls_trackbar32（17 字符）——16 会
+    // 被安全截断（结果恰好正确，但以后往里加类名判断就是坑）
+    wchar_t cls[32];
+    if (GetClassNameW(ctrl, cls, 32) && wcscmp(cls, L"STATIC") == 0 &&
         ctrl_w >= Sc(660) - 2 * Sc(16) - Sc(140))
         return PA_STRETCH;
     return PA_LEFT;
@@ -236,9 +239,11 @@ void PtCollectItems(HWND hwnd) {
     // 不参与滚动）。配套 dock 公式 y = ch - Sc(26) - Sc(14)：无滚动时与
     // 基线位逐像素一致（客户高 = rb.bottom + Sc(14)）
     HWND bok = GetDlgItem(hwnd, IDOK);
-    RECT rb;
-    GetWindowRect(bok, &rb);
-    MapWindowPoints(HWND_DESKTOP, hwnd, (LPPOINT)&rb, 2);
+    RECT rb = {};   // C-1（2026-11-25 审查）：GetDlgItem/GetWindowRect 失败
+                    //（资源枯竭）时不留垃圾值——content_h 落 0+Sc(30)，
+                    // 无滚动需求，布局安全
+    if (bok && GetWindowRect(bok, &rb))
+        MapWindowPoints(HWND_DESKTOP, hwnd, (LPPOINT)&rb, 2);
     g_st.content_h = rb.top + Sc(30);
 }
 
@@ -319,6 +324,28 @@ void PtScrollBy(HWND hwnd, int dy) {
     int y = crc.bottom - Sc(26) - Sc(14);
     SetWindowPos(bok, nullptr, rb.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     SetWindowPos(bcan, nullptr, rc.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// U-1（2026-11-25 审查）：Tab / Shift+Tab 把焦点移到可视区外时滚入。
+// 可视下界扣掉固定底部的按钮栏（Sc(26)+Sc(14)+底缝）；按钮自身不在滚动
+// 内容里、永远可见，跳过。调用时机 = IsDialogMessageW 消化完键盘导航
+//（Tab 消化在它内部，截不到消息本身），此时焦点已落位
+void PtEnsureFocusedVisible(HWND hwnd) {
+    if (!PtVScrollVisible(hwnd)) return;
+    HWND f = GetFocus();
+    if (!f || !IsChild(hwnd, f)) return;
+    int id = GetDlgCtrlID(f);
+    if (id == IDOK || id == IDCANCEL) return;
+    RECT rc;
+    if (!GetWindowRect(f, &rc)) return;
+    MapWindowPoints(HWND_DESKTOP, hwnd, (LPPOINT)&rc, 2);
+    RECT crc;
+    GetClientRect(hwnd, &crc);
+    int vis_top = g_st.y_off;
+    int vis_bottom = g_st.y_off + crc.bottom - Sc(40);   // 按钮栏高 + 底缝
+    if (rc.top >= vis_top && rc.bottom <= vis_bottom) return;
+    PtScrollBy(hwnd, rc.top < vis_top ? rc.top - vis_top
+                                      : rc.bottom - vis_bottom);
 }
 
 // ---- IO 状态行文案（方案 §5）----
@@ -836,9 +863,10 @@ void PtOnOk(HWND hwnd) {
                                           BM_GETCHECK, 0, 0) == BST_CHECKED;
     st.sensor_summary = SendMessageW(GetDlgItem(hwnd, IDC_SENSOR_CHK), BM_GETCHECK, 0, 0) == BST_CHECKED;
     st.debug_logs = SendMessageW(GetDlgItem(hwnd, IDC_DEBUG_CHK), BM_GETCHECK, 0, 0) == BST_CHECKED;
-    // 崩溃转储开关：读回 + 即时生效（旗标/WER 注册当场翻转，不等重启）
+    // 崩溃转储开关：读回 + 即时生效（旗标/WER 注册当场翻转，不等重启）；
+    // 传父窗——登记是我们的却删不掉（非提权写不了 HKLM）时在此弹提示
     st.crash_dumps = SendMessageW(GetDlgItem(hwnd, IDC_CRASHDUMP_CHK), BM_GETCHECK, 0, 0) == BST_CHECKED;
-    plugin.SetCrashDumps(st.crash_dumps);
+    plugin.SetCrashDumps(st.crash_dumps, hwnd);
     int eff = PtCboSel(hwnd, IDC_EFFECT_CBO);
     if (eff >= 0) st.popup_effect = PtClampEffectForOS(eff);   // 低系统存档降级透明档
     int col = PtCboSel(hwnd, IDC_COLOR_CBO);
@@ -936,7 +964,7 @@ LRESULT CALLBACK PtOptionsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (id == IDC_OPENDEBUG_BTN) {
             // 日志查看入口：资源管理器打开 debug 目录（etw_file.log /
-            // crash.log / crash.dmp / werdumps 都在这里），选中方便用户定位
+            // crash.log / werdumps 都在这里），选中方便用户定位
             wchar_t dbg_dir[MAX_PATH] = L"";
             if (PTM_GetDebugDir(dbg_dir, MAX_PATH) && dbg_dir[0])
                 ShellExecuteW(hwnd, L"open", dbg_dir, nullptr, nullptr, SW_SHOWNORMAL);
@@ -996,9 +1024,15 @@ LRESULT CALLBACK PtOptionsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSEWHEEL: {
-        // 滚轮一档滚三行（combo 焦点截胡见模态循环——comctl 会自翻选中项）
+        // 滚轮一档滚三行（combo 焦点截胡见模态循环——comctl 会自翻选中项）。
+        // U-2（2026-11-25 审查）：高分辨率滚轮/触控板一条 WM_MOUSEWHEEL 的
+        // delta 可小于 WHEEL_DELTA——按实际幅值换算步长，不足一档的余量
+        // 累加（旧实现每条消息固定滚 60px，触控板轻扫连发小幅消息滚过头）
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
-        PtScrollBy(hwnd, delta > 0 ? -Sc(60) : Sc(60));
+        g_st.wheel_carry += delta;
+        int steps = g_st.wheel_carry / WHEEL_DELTA;   // 向零取整：正负各自成档
+        g_st.wheel_carry -= steps * WHEEL_DELTA;
+        if (steps) PtScrollBy(hwnd, -steps * Sc(60));
         return 0;
     }
     case WM_SIZE:
@@ -1191,7 +1225,11 @@ ITMPlugin::OptionReturn PtShowOptionsDialog(HWND hParent) {
             // 截胡消息不走 IsDialogMessage（防它把 PgUp 当导航键消化掉）
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-        } else if (!IsDialogMessageW(hwnd, &msg)) {
+        } else if (IsDialogMessageW(hwnd, &msg)) {
+            // U-1（2026-11-25 审查）：Tab/Shift+Tab 的导航消化在这里——
+            // 焦点可能已落到可视区外（滚出上缘 / 被底部按钮栏盖住），滚回
+            PtEnsureFocusedVisible(hwnd);
+        } else {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

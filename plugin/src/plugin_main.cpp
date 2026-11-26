@@ -1,7 +1,8 @@
 // plugin_main.cpp — ITMPlugin implementation + data pipeline + crash guards
 // Skeleton disciplines inherited from PNM (issue-level lessons kept):
-//   - crash handler + VEH + invalid-param handler + WER LocalDumps, all
-//     installed in InitOnce BEFORE the first window is created (issue #7)
+//   - VEH + invalid-param handler + WER LocalDumps, all installed in
+//     InitOnce BEFORE the first window is created (issue #7). The host's
+//     unhandled-exception filter slot is NOT taken (see InitCrashHandlers)
 //   - InitOnce double entry (OnInitialize / EI_CONFIG_DIR / first
 //     DataRequired) for 1.85/1.86 host differences (issue #12)
 //   - TimerQueue tick with CAS re-entrancy guard; cross-thread data only
@@ -11,20 +12,58 @@
 #include "options_dialog.h"
 #include "utils.h"
 #include <shellapi.h>
-#include <dbghelp.h>
 #include <commctrl.h>
+#include <process.h>   // _beginthreadex（退出前先停：停会话放工作线程）
 
-#pragma comment(lib, "dbghelp.lib")
+#pragma comment(lib, "comctl32.lib")   // SetWindowSubclass（退出前先停，TM 主窗子类化）
 
 // ============================================================
 // crash diagnostics (PNM-inherited, zero-CRT logging path)
 // ============================================================
 
-// 崩溃诊断总开关（设置页「崩溃诊断」，默认开）：进程内 handler 安装保持
-// 无条件，入口以旗标短路；WER LocalDumps 注册/撤销随开关即时生效
-static std::atomic<bool> s_crash_dumps_on{true};
+// 崩溃转储开关（设置页「崩溃时自动保存转储」，默认开；settings.json
+// "crash_dumps"）。语义对齐 PNM issue #20：开关只管「转储」——本插件自己
+// 不写转储（见 InitCrashHandlers），转储只有 WER LocalDumps 一处，随开关
+// 登记或撤销；crash.log 是纯文本小日志、定位崩溃原因的底线证据，保持
+// 常开不受开关控制。C-1（2026-11-25 审查）：进程内旗标已删——b10dbc6
+// 删掉 PtmCrashHandler 后它只剩存和读没有任何消费方，真正生效的状态在
+// WER 登记里（设置页读 settings.crash_dumps，不读旗标）
 
-// serious-code gate（VEH/SUF 共用）
+// 进程内异常 hook 的登记句柄（装/摘见 InitCrashHandlers /
+// UninstallCrashHandlers）。两类 hook 的归属不同，卸载时的处置也不同：
+//
+// VEH 挂在进程级链表里。DLL 被 TM FreeLibrary 后若不摘，任何 first-chance
+// 异常的分发会跳进已解除映射的代码页——链表里的悬空指针让
+// RtlpCallVectoredHandlers 二次 AV 无限循环，进程被 WER 当崩溃收场、落
+// dump（pid 33228 退出 dump 实锤：
+// <Unloaded_ProcessTopMonitor.dll>+0x42990 in RtlpCallVectoredHandlers）。
+// 所以句柄必须留住，显式卸载时按句柄摘。
+//
+// invalid-parameter handler 不是全进程单槽：/MT 下槽在本 DLL 自己的 CRT
+// 数据里，别的模块调不到，卸载后也没人引用——不需要配对还原。
+//
+// SetUnhandledExceptionFilter（未处理异常过滤器）本插件不装，2026-11-25
+// 起（PNM 5331c78 同款，方案 docs/plans/2026-11-25-未处理异常过滤器核对与
+// 修法方案.md）。那个槽全进程只有一个，而且是宿主的：TM 启动时就装了
+// 自己的（TrafficMonitor.cpp 的 CTrafficMonitorApp 构造调 crashtool.cpp 的
+// StartCrashReport，写 %TEMP% 转储 + 弹崩溃对话框）。插件占上去，TM 这套就整个失效——真
+// 崩溃时没有对话框、主程序自己的转储也不保存（与 PNM 版本、系统版本都
+// 无关）。「存旧值、卸载时还原」也不成立：TM 的 ~CPluginManager 是正序
+// 卸载，兄弟插件先卸，旧值多半已是死地址；本机（Win11 26300）实测
+// 死地址写不进槽（系统拒收后槽变 NULL），宿主过滤器照样丢
+static PVOID s_veh_handle = nullptr;                       // Add 的返回句柄
+
+// 进程正在退出（Win8+，其它线程已被系统结束）——DllMain(DETACH) 置位，
+// 声明见 utils.h。EtwFileCollector::StopForUnload 的退出分支据此一个会话
+// 都不停（ControlTraceW(STOP) 的系统信息采集会调进已卸载模块，每次托盘
+// 退出必崩，PNM issue #20 实锤）。
+volatile bool g_ptm_exit_threads_dead = false;
+
+// 「退出前先停」已装上（TM 主窗已子类化）。声明见 utils.h；只在 UI 线程
+//（watchdog 心跳 / ExitWatchProc）读写。
+std::atomic<bool> g_ptm_exit_watch_armed{ false };
+
+// serious-code gate（VEH 用）
 static bool PtIsSeriousCrash(DWORD code) {
     static const DWORD serious[] = {
         0xC0000005, 0xC000001D, 0xC000008C, 0xC0000094, 0xC00000FD,
@@ -34,7 +73,7 @@ static bool PtIsSeriousCrash(DWORD code) {
     return false;
 }
 
-// crash.log append (pure Win32 zero-CRT path, VEH/SUF 共用)
+// crash.log append (pure Win32 zero-CRT path, VEH 用)
 static void PtAppendCrashLog(EXCEPTION_POINTERS* ep, DWORD code,
                              void* const* stack, USHORT nstack) {
     auto hexw = [](wchar_t* out, unsigned long long v, int nd) {
@@ -84,13 +123,14 @@ static void PtAppendCrashLog(EXCEPTION_POINTERS* ep, DWORD code,
     CloseHandle(hLog);
 }
 
-// C-8 治本（2026-11-10 审查）：VEH 第一机会只轻量记 crash.log，绝不写
-// crash.dmp——第一机会能看到一切异常，包括宿主/兄弟插件用 SEH __try
-// 正常消化的 0xC0000005（探活类代码、CRT 内部重试），此时 CREATE_ALWAYS
-// 覆盖 crash.dmp 会把真崩溃现场顶替掉（诊断污染）。dump 写入只留给
-// SetUnhandledExceptionFilter 路径（异常真正未被任何人处理时才到达）
+// C-8 治本（2026-11-10 审查）：VEH 第一机会只轻量记 crash.log，不写转储
+// ——第一机会能看到一切异常，包括宿主/兄弟插件用 SEH __try 正常消化的
+// 0xC0000005（探活类代码、CRT 内部重试），此时写 dump 会把真崩溃现场
+// 顶替掉（诊断污染）。本插件自己也不写 dump：未被处理的异常由 TM 自带
+// 的崩溃处理落 %TEMP% 转储，另有 WER LocalDumps（见 ApplyWerLocalDumps）
 static LONG WINAPI PtmVehHandler(EXCEPTION_POINTERS* ep) {
-    if (!s_crash_dumps_on.load()) return EXCEPTION_CONTINUE_SEARCH;   // 设置关=未安装
+    // crash.log 常开（开关只管转储，见 s_crash_dumps_on 注释）；有 serious
+    // 判定 + 10s 同址去重闸，第一机会高频路径的记录量可控
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (!PtIsSeriousCrash(code)) return EXCEPTION_CONTINUE_SEARCH;
 
@@ -112,45 +152,10 @@ static LONG WINAPI PtmVehHandler(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-// SetUnhandledExceptionFilter 路径：未被任何人处理的异常（进程将死）
-// ——log + minidump 全写
-static LONG WINAPI PtmCrashHandler(EXCEPTION_POINTERS* ep) {
-    if (!s_crash_dumps_on.load()) return EXCEPTION_CONTINUE_SEARCH;   // 设置关=未安装
-    DWORD code = ep->ExceptionRecord->ExceptionCode;
-    if (!PtIsSeriousCrash(code)) return EXCEPTION_CONTINUE_SEARCH;
-
-    // crash.log FIRST (pure Win32): the original exception must be captured
-    // before MiniDumpWriteDump, which can failfast again and lose everything
-    void* stack[24] = {};
-    USHORT nstack = CaptureStackBackTrace(2, 24, stack, nullptr);
-    PtAppendCrashLog(ep, code, stack, nstack);
-
-    wchar_t dir[MAX_PATH] = L"";
-    if (PTM_GetDebugDir(dir, MAX_PATH)) {
-        size_t dlen = wcslen(dir);
-        static const wchar_t dsuf[] = L"\\crash.dmp";
-        size_t dlen2 = (sizeof(dsuf) / sizeof(wchar_t)) - 1;
-        if (dlen + dlen2 < MAX_PATH) {
-            wchar_t dmppath[MAX_PATH];
-            memcpy(dmppath, dir, dlen * sizeof(wchar_t));
-            memcpy(dmppath + dlen, dsuf, (dlen2 + 1) * sizeof(wchar_t));
-            HANDLE hFile = CreateFileW(dmppath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-            if (hFile != INVALID_HANDLE_VALUE) {
-                MINIDUMP_EXCEPTION_INFORMATION mei = { GetCurrentThreadId(), ep, FALSE };
-                MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hFile,
-                                  MiniDumpNormal, &mei, nullptr, nullptr);
-                CloseHandle(hFile);
-            }
-        }
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
 // CRT invalid-parameter handler: log + failfast exactly like the CRT would
 static void PtmInvalidParamHandler(const wchar_t* expr, const wchar_t* func,
                                    const wchar_t* file, unsigned line, uintptr_t) {
-    // 关=跳过日志（failfast 照旧，保持 CRT 语义不变）
-    if (!s_crash_dumps_on.load()) __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    // crash.log 常开（开关只管转储）；failfast 照旧，保持 CRT 语义不变
     static volatile LONG s_in_handler = 0;
     if (InterlockedIncrement(&s_in_handler) > 1)
         __fastfail(FAST_FAIL_FATAL_APP_EXIT);
@@ -209,65 +214,272 @@ static void PtmInvalidParamHandler(const wchar_t* expr, const wchar_t* func,
 
 // WER LocalDumps: kernel-level dumps independent of in-process handlers.
 // 开（on）：注册 DumpFolder=本插件 debug\werdumps（3 份 minidump 滚动）。
-// 关（off）：仅当当前 DumpFolder 指向本插件目录（注册的是我们写的值）时
-// 撤销三值——兄弟插件 PNM 若持有该键（指向它的目录）则原样保留，由 PNM
-// 自己管理；键本身留着，避免误删他人配置。
-static void ApplyWerLocalDumps(bool on) {
-    const wchar_t* subkey =
-        L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\TrafficMonitor.exe";
+// 关（off）：仅当登记是我们写的（DumpFolder 指向本插件目录）时撤销，
+// 兄弟插件 PNM 的登记原样保留——登记与归属判定抽在 utils.h（root/key
+// 可注入，生产传 HKLM+真实键，自动化验证传 HKCU 临时键不碰真实登记），
+// 64 位注册表视图纪律也收在那边（WER 只读 64 位视图，x86 版同登）。
+// 返回分支的处置结果，供设置窗「写不进去/删不掉」提示（B-2，2026-11-25
+// 审查：开启方向接住 PTM_WerRegister 的返回值，失败不再装作已开启）
+static PtmWerUnreg ApplyWerLocalDumps(bool on) {
     wchar_t our_dir[MAX_PATH] = L"";
-    if (PTM_GetDebugDir(our_dir, MAX_PATH) && our_dir[0])
-        wcscat_s(our_dir, L"\\werdumps");
+    if (PTM_GetDebugDir(our_dir, MAX_PATH) && our_dir[0]) {
+        // L-1（2026-11-25 审查）：目录路径 227~235 字符时 wcscat_s 固定
+        // 缓冲溢出 → invalid-param failfast（启动必走本函数）。放不下就
+        // 跳过本次登记/撤销（深层安装目录的 WER 转储如实降级不可用）
+        static const wchar_t suf[] = L"\\werdumps";
+        size_t len = wcslen(our_dir), slen = (sizeof(suf) / sizeof(wchar_t)) - 1;
+        if (len + slen < MAX_PATH)
+            memcpy(our_dir + len, suf, (slen + 1) * sizeof(wchar_t));
+        else
+            our_dir[0] = 0;
+    }
     if (on) {
-        HKEY hk = nullptr;
-        LSTATUS st = RegCreateKeyExW(HKEY_LOCAL_MACHINE, subkey,
-            0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr);
-        if (st != ERROR_SUCCESS) return;
         if (our_dir[0]) {
             CreateDirectoryW(our_dir, nullptr);
-            RegSetValueExW(hk, L"DumpFolder", 0, REG_SZ,
-                           (const BYTE*)our_dir, (DWORD)((wcslen(our_dir) + 1) * sizeof(wchar_t)));
-            DWORD type = 1;   // MiniDump（全量 dump 单次 300-400MB，PNM 实测教训）
-            RegSetValueExW(hk, L"DumpType", 0, REG_DWORD, (const BYTE*)&type, sizeof(type));
-            DWORD count = 3;
-            RegSetValueExW(hk, L"DumpCount", 0, REG_DWORD, (const BYTE*)&count, sizeof(count));
+            return PTM_WerRegister(HKEY_LOCAL_MACHINE, PTM_WerLocalDumpsKey(), our_dir)
+                       ? PTM_WER_REMOVED : PTM_WER_REG_FAILED;
         }
-        RegCloseKey(hk);
+        return PTM_WER_REMOVED;
+    }
+    return PTM_WerUnregister(HKEY_LOCAL_MACHINE, PTM_WerLocalDumpsKey());
+}
+
+// 崩溃转储开关的应用入口（WER 注册同步翻转），启动路径与设置页
+// 「确定」路径共用。hint_parent 非空 = 用户刚在设置窗里操作的：开启方向
+// 写不进去、关闭方向删不掉（都是非提权进程写不了 HKLM）就明说，不然用户
+// 拨了开关状态不动，以为开关坏了（PNM issue #20 同款；B-2 补齐开启方向）
+void CProcessTopPlugin::SetCrashDumps(bool on, void* hint_parent) {
+    if (on) {
+        if (ApplyWerLocalDumps(true) != PTM_WER_REMOVED && hint_parent) {
+            MessageBoxW((HWND)hint_parent,
+                TR(L"崩溃转储已开启，但写入系统转储登记需要管理员权限，本次未能生效。请以管理员身份运行一次 TrafficMonitor，再回到这里开一次。"),
+                TR(L"插件设置"), MB_OK | MB_ICONWARNING);
+        }
         return;
     }
-    // off: 只撤销自己写的值（DumpFolder 等于本插件路径才动手）
-    HKEY hk = nullptr;
-    LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey,
-                               0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hk);
-    if (st != ERROR_SUCCESS) return;
-    wchar_t cur[MAX_PATH] = L"";
-    DWORD cb = sizeof(cur);
-    if (RegQueryValueExW(hk, L"DumpFolder", nullptr, nullptr, (BYTE*)cur, &cb) == ERROR_SUCCESS &&
-        _wcsicmp(cur, our_dir) == 0) {
-        RegDeleteValueW(hk, L"DumpFolder");
-        RegDeleteValueW(hk, L"DumpType");
-        RegDeleteValueW(hk, L"DumpCount");
+    if (ApplyWerLocalDumps(false) == PTM_WER_REMOVE_FAILED && hint_parent) {
+        MessageBoxW((HWND)hint_parent,
+            TR(L"崩溃转储已关闭，但移除系统里的转储登记需要管理员权限。请以管理员身份运行一次 TrafficMonitor，再回到这里关一次。"),
+            TR(L"插件设置"), MB_OK | MB_ICONWARNING);
     }
-    RegCloseKey(hk);
-}
-
-// 崩溃诊断总开关实现见文件头部 s_crash_dumps_on；此处只是设置页/InitOnce
-// 的应用入口（旗标 + WER 注册同步翻转）
-void CProcessTopPlugin::SetCrashDumps(bool on) {
-    s_crash_dumps_on.store(on);
-    ApplyWerLocalDumps(on);
-}
-
-bool CProcessTopPlugin::CrashDumpsEnabled() {
-    return s_crash_dumps_on.load();
 }
 
 void CProcessTopPlugin::InitCrashHandlers() {
-    // C-8：VEH（第一机会）只记 log；dump 只在 SUF（未处理异常）路径写
-    SetUnhandledExceptionFilter(PtmCrashHandler);
-    AddVectoredExceptionHandler(1, PtmVehHandler);
+    // 只装两类进程内 hook，不碰宿主的未处理异常过滤器单槽（缘由见
+    // s_veh_handle 的注释）。C-8：VEH（第一机会）只记 crash.log；转储
+    // 由 TM 自带的崩溃处理和下面的 WER LocalDumps 负责。
+    // invalid-param 不存旧值：/MT 下槽在本 DLL 自己的 CRT 里，卸载后没人
+    // 引用，不存在「还原给别人」的问题
+    s_veh_handle = AddVectoredExceptionHandler(1, PtmVehHandler);
     _set_invalid_parameter_handler(PtmInvalidParamHandler);
-    ApplyWerLocalDumps(true);   // 旗标默认开；LoadSettings 后 SetCrashDumps 校正
+    // 默认开；LoadSettings 后 SetCrashDumps 按配置校正。启动语境无 UI 可
+    // 提示，登记失败（非提权）在此静默——设置页打开时按实况提示（B-2）
+    ApplyWerLocalDumps(true);
+}
+
+void CProcessTopPlugin::UninstallCrashHandlers(bool free_library) {
+    // VEH 只在显式卸载（FreeLibrary，DllMain DETACH 的 reserved == NULL）
+    // 时按句柄摘：DLL 的代码页马上要解除映射，链表里留着它就是死节点。
+    // 进程退出分支（reserved != NULL）不摘——所有模块都留到进程结束，
+    // 钩子始终有效，摘了反而丢掉退出收尾阶段后续崩溃的 crash.log 记录
+    //（PNM 5331c78 同款）。
+    // 未处理异常过滤器和 invalid-param 这里都不动：前者本插件没占过；
+    // 后者的槽随本 DLL 一起消失
+    if (free_library && s_veh_handle) {
+        RemoveVectoredExceptionHandler(s_veh_handle);   // by handle，精确摘除
+        s_veh_handle = nullptr;
+    }
+}
+
+// ============================================================
+// 「退出前先停」ETW 会话 + 「退出前先收」（PNM issue #20 平移 + X-1 治本）
+// ControlTraceW(STOP) 只在进程完好时发出：TM 的手动退出（托盘退出、主窗
+// 关闭、「已在运行」对话框的退出）最后都走主窗 WM_CLOSE——那一刻进程完
+// 好、系统组件都在、线程都活着。在 TM 主窗上装 comctl32 子类，收到
+// WM_CLOSE 先做一轮「退出前先收」（等在飞 tick 收尾 → 停 ETW → 停 GPU →
+// 落盘脏设置）再放行；退出阶段（DllMain）由 StopForUnload 的 FreeLibrary
+// 分支兜底（X-3 治本：不再解锁消费者，让它留在 ProcessTrace 内核调用里
+// 等 ExitProcess 整体回收），正常退出不再被系统记成崩溃、不再每次落 WER
+// 转储。关机/注销不走 WM_CLOSE：WM_QUERYENDSESSION 只落盘（关机可能被取消），
+// WM_ENDSESSION 确认会话结束后才停定时器 / 采集，同一子类里接住。
+//
+// 安装时机（PNM 三版演进收口后的形态）：TM 主窗创建晚于插件加载、取数
+// 不在主线程，PNM 最终用「插件自己的隐形窗口每秒试装」。PTM 已有等价
+// 心跳——watchdog 窗（UI 线程 message-only，1s WM_TIMER，A1 治本产物）
+// ——直接在那里调 TryArmExitWatch，不再多建窗口。
+// ============================================================
+namespace {
+// TM 主窗类名：写死在 TrafficMonitor 源码 stdafx.h 的 APP_CLASS_NAME，
+// TM 自己也用它找上一实例。类名对不上就装不上，退回「退出时不关、
+// 下次启动接管」（不崩，只是留一个会话）。
+const wchar_t kTmMainClass[] = L"TrafficMonitor_r7XZaS4p";
+constexpr UINT_PTR kExitWatchSubclassId = 0x50544D45;   // 'PTME'
+// WM_CLOSE 后停会话的主线程等待上限（X-2，2026-11-25 审查）：必须大于
+// Stop() 自身上限（等消费者 3s + join 余量）+ 在飞 tick 的 Start 长尾，
+// 两侧对齐后「主线程放弃 × 工作线程还在跑」的赛跑窗口才真正到不了。
+// 退出时多等几秒没有代价，丢下线程才有
+constexpr DWORD kEtwExitStopMaxWaitMs = 6000;
+// 关机/注销（WM_ENDSESSION）语境的等待上限（L-3）：系统给应用的时间有限
+//（超时会被强杀），落盘必做、停会话尽力而为，停不完留给下次启动按名接管
+constexpr DWORD kEtwExitEndSessionWaitMs = 1500;
+HWND g_tm_main_hwnd = nullptr;        // 已装上退出监听的 TM 主窗（UI 线程读写）
+HWND g_tm_main_candidate = nullptr;   // 找到的 TM 主窗，省得每次枚举（UI 线程读写）
+}
+
+// 是不是本进程的 TM 主窗：同进程 + 类名匹配。句柄值会被系统回收再分配
+// 给别的窗口，所以每次用之前都重新认一遍，不凭记下来的句柄直接装。
+static bool PtIsTmMainWindow(HWND h) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return false;
+    wchar_t cls[64] = {};
+    GetClassNameW(h, cls, 64);
+    return wcscmp(cls, kTmMainClass) == 0;
+}
+
+// 同进程、类名匹配的顶层窗口（不限线程）
+static HWND PtFindTmMainWindow() {
+    struct Ctx { HWND found; } ctx{ nullptr };
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        if (!PtIsTmMainWindow(h)) return TRUE;
+        reinterpret_cast<Ctx*>(lp)->found = h;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
+// comctl32 子类，和锚窗跟随同一套框架：GWLP_WNDPROC 链头是通用控件库的
+// 中性过程，本方过程地址不被任何一方持有，摘除就是从表里删节点。
+static LRESULT CALLBACK ExitWatchProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                      UINT_PTR, DWORD_PTR) {
+    if (msg == WM_CLOSE) {
+        CProcessTopPlugin::Instance().StopEtwForExit();
+    } else if (msg == WM_ENDSESSION) {
+        // L-3（2026-11-26 补测修正）：关机/注销不走 WM_CLOSE。系统先发
+        // WM_QUERYENDSESSION 询问——之后关机是可能被取消的（别的程序拒绝、
+        // 用户取消）；那一刻只落盘。WM_ENDSESSION（wParam 非零）才是「会话
+        // 确实要结束」，此刻才停定时器 / 采集：停早了，关机被取消后 TM 还
+        // 在跑，本插件却已经不再刷新、会话也不再重启，直到 TM 重启
+        if (wp) CProcessTopPlugin::Instance().OnSessionEnding();
+    } else if (msg == WM_QUERYENDSESSION) {
+        CProcessTopPlugin::Instance().FlushDirtySettings();
+    } else if (msg == WM_NCDESTROY) {
+        // 窗口销毁：comctl32 随窗口清理子类表，这里只清状态。TM 不重建
+        // 主窗；真出现了新主窗，watchdog 心跳重新开始找。
+        g_tm_main_hwnd = nullptr;
+        g_tm_main_candidate = nullptr;
+        g_ptm_exit_watch_armed = false;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void CProcessTopPlugin::TryArmExitWatch() {
+    // 只在 UI 线程上被调（watchdog 窗的 1s 心跳）。已装上直接短路：心跳
+    // 每秒一次，此处纳秒级
+    if (g_ptm_exit_watch_armed.load(std::memory_order_relaxed)) return;
+    HWND tm = g_tm_main_candidate;
+    if (!tm || !PtIsTmMainWindow(tm)) {
+        tm = PtFindTmMainWindow();
+        if (!tm) return;
+        g_tm_main_candidate = tm;
+    }
+    // 必须在 TM 主窗属主线程上装（comctl32 子类按窗口+线程生效）；万一
+    // watchdog 不在属主线程（理论场景），装不上=退回「退出时不关」，不崩
+    if (GetWindowThreadProcessId(tm, nullptr) != GetCurrentThreadId()) return;
+    if (!SetWindowSubclass(tm, ExitWatchProc, kExitWatchSubclassId, 0)) return;
+    g_tm_main_hwnd = tm;
+    g_ptm_exit_watch_armed = true;
+    m_etw.LogNote(L"exit watch armed on TM main window (WM_CLOSE stops the ETW session before exit)");
+}
+
+void CProcessTopPlugin::RemoveExitWatch() {
+    // 从通用控件库的子类表摘本节点；表空自动还原原过程
+    HWND tm = g_tm_main_hwnd;
+    g_tm_main_hwnd = nullptr;
+    if (tm && IsWindow(tm)) RemoveWindowSubclass(tm, ExitWatchProc, kExitWatchSubclassId);
+    g_tm_main_candidate = nullptr;
+    g_ptm_exit_watch_armed = false;
+}
+
+void CProcessTopPlugin::StopEtwForExit() {
+    // 幂等单向锁存：TM 主窗 WM_CLOSE 之后没有「取消退出」这条路（OnClose
+    // 恒退出），第二次不会来；锁存同时是 RefreshTick 重启抑制的总闸（X-4）
+    if (m_etw_exit_stop_started.exchange(true)) return;
+    ExitCollect(kEtwExitStopMaxWaitMs);
+}
+
+void CProcessTopPlugin::OnSessionEnding() {
+    // L-3：WM_ENDSESSION（wParam 非零）——系统已确认会话结束，进程随时可能
+    // 被终止。若 WM_CLOSE 已先到（先收已做完）这里直接短路；落盘必做、停
+    // 会话尽力而为（系统给应用的时间有限，等待上限压到 1.5s），停不完的
+    // 会话留给下次启动按名接管
+    if (m_etw_exit_stop_started.exchange(true)) return;
+    ExitCollect(kEtwExitEndSessionWaitMs);
+}
+
+void CProcessTopPlugin::FlushDirtySettings() {
+    // L-3（2026-11-26 补测修正）：WM_QUERYENDSESSION——系统在问「能不能
+    // 关机」，关机可能被取消。这里不做任何会让仍在运行的进程停摆的动作
+    //（不停定时器、不停采集、不上退出锁存），只把右键菜单改动的脏设置
+    // 落盘：万一后面的收尾被强杀来不及做，改动也不丢
+    if (g_shutting_down) return;
+    if (!m_settings_dirty) return;
+    SaveWindowConfigsNow();
+    m_settings_dirty = false;
+    m_etw.LogNote(L"session end query: dirty settings flushed (timers and collectors left running)");
+}
+
+void CProcessTopPlugin::ExitCollect(DWORD etw_wait_ms) {
+    if (g_shutting_down) return;   // 已经在卸载收尾里，交给 StopForUnload()
+    ULONGLONG t0 = GetTickCount64();
+    m_etw.LogNote(L"exit collect: stopping tick/GPU/ETW + saving dirty settings before TM exits (etw budget %u ms)",
+                  (unsigned)etw_wait_ms);
+    // 1) 停刷新/补拍 timer 并同步等在飞的一拍收尾（X-1 治本主刀）：
+    //    DllMain 到来时不再有在飞回调可跑进已解除映射的 DLL 代码。tick
+    //    回调只 PostMessage、不依赖 UI 线程，此处同步等待不会互等；回调
+    //    各段有界（ETW Start 最坏 ~4.5s、GPU 冷启动 +50ms、PDH 采集 ms 级）。
+    //    先停 timer 再停 ETW：停 ETW 的工作线程不再跟在飞 tick 抢
+    //    m_lifecycle_mutex（X-2 列举的「tick 在 Start 里持锁 4.5s，停会话
+    //    线程在锁上排队」的长尾随之消除）
+    StopRefreshTimer(true);
+    StopKickTimer(true);
+    // 2) 停 ETW 会话（工作线程）：ControlTraceW(STOP) 让系统做一轮信息
+    //    采集（显卡、网卡、磁盘、服务……），耗时不确定。等待上限大于
+    //    Stop() 自身上限（X-2：主线程先放弃 = 丢下还在跑的停会话线程，
+    //    FreeLibrary 后对同一 std::thread 一边 join 一边 detach + 用已
+    //    析构的锁，大概率崩）
+    HANDLE h = (HANDLE)_beginthreadex(nullptr, 0, EtwEarlyStopThread, this, 0, nullptr);
+    if (!h) {
+        m_etw.Stop();   // 建线程失败（资源枯竭）：同步停，Stop 自身有界
+        m_etw.LogNote(L"ETW session stopped before exit (sync, %llu ms)", GetTickCount64() - t0);
+    } else {
+        bool finished = WaitForSingleObject(h, etw_wait_ms) == WAIT_OBJECT_0;
+        CloseHandle(h);
+        if (finished)
+            m_etw.LogNote(L"ETW session stopped before exit (%llu ms)", GetTickCount64() - t0);
+        else
+            // X-2③：如实描述——工作线程还卡在 Stop 里（消费者 3s 未退），
+            // 后续 DllMain 的 StopForUnload 兜底（不停会话、不解锁），线程
+            // 被丢下，映像解除映射后仍有落进已卸载代码的极窄理论窗口
+            m_etw.LogNote(L"ETW stop did not finish within %u ms; unload fallback takes over (worker may be left running)",
+                          (unsigned)etw_wait_ms);
+    }
+    // 3) 停 GPU（X-1 同源）：tick 已死，PDH 查询句柄 / m_fmt_buf 不再有
+    //    并发用户后才关
+    m_gpu.EnsureStopped();
+    // 4) 脏设置落盘（B-1）：右键菜单改动只置脏标志，落盘全靠 watchdog
+    //    1s 心跳 + 30s 节流——最后一次改动到节盘点之间退出即丢，退出链
+    //    上补最终落盘
+    if (m_settings_dirty) {
+        SaveWindowConfigsNow();
+        m_settings_dirty = false;
+    }
+}
+
+unsigned __stdcall CProcessTopPlugin::EtwEarlyStopThread(void* param) {
+    auto* self = static_cast<CProcessTopPlugin*>(param);
+    self->m_etw.Stop();
+    return 0;
 }
 
 // ============================================================
@@ -578,6 +790,9 @@ CProcessTopPlugin::CProcessTopPlugin() {
 CProcessTopPlugin::~CProcessTopPlugin() {
     StopRefreshTimer();
     StopKickTimer();
+    // 进程正在退出（Win8+）时不摘：主窗要么已经销毁，要么随进程一起没，
+    // 不必碰通用控件库（PNM 同款纪律）
+    if (!g_ptm_exit_threads_dead) RemoveExitWatch();
     if (m_lock_inited) {
         DeleteCriticalSection(&m_data_lock);
         m_lock_inited = false;
@@ -595,8 +810,8 @@ const wchar_t* CProcessTopPlugin::GetInfo(PluginInfoIndex i) {
     case TMI_NAME: return L"ProcessTopMonitor";
     case TMI_DESCRIPTION: return L"Per-process CPU/memory/disk usage ranking";
     case TMI_AUTHOR: return L"deYangar";
-    case TMI_COPYRIGHT: return L"MIT";
-    case TMI_VERSION: return L"0.1.0";
+    case TMI_COPYRIGHT: return L"GPL-3.0";   // 与 LICENSE / resource.rc 一致
+    case TMI_VERSION: return L"1.1.1";       // 发版时与 resource.rc 的版本四段同步
     case TMI_URL: return L"https://github.com/deYangar/ProcessTopMonitor";
     default: return L"";
     }
@@ -983,7 +1198,15 @@ void CProcessTopPlugin::BuildTooltip() {
     }
     wcscat_s(tip, kTipSize, L"\n");
     if (m_etw.Grade() == FileIoGrade::C) {
-        wcscat_s(tip, kTipSize, TR(L"\u26a0 IO 口径：全句柄（含网络）——需要管理员权限获取精确磁盘口径\n"));
+        // L-2（2026-11-25 审查，11-10 C-4 同族残留）：TR 译文超长（只有
+        // 损坏的语言文件能做到，>1900 字符触发）时 wcscat_s 溢出 =
+        // invalid-param failfast 杀宿主——先截断进临时缓冲，再按长度拼
+        wchar_t io_tip[256];
+        _snwprintf_s(io_tip, 256, _TRUNCATE,
+                     TR(L"\u26a0 IO 口径：全句柄（含网络）——需要管理员权限获取精确磁盘口径\n"));
+        size_t tl = wcslen(tip), wl = wcslen(io_tip);
+        if (tl + wl < kTipSize)
+            memcpy(tip + tl, io_tip, (wl + 1) * sizeof(wchar_t));
     }
     // CPU top3
     int count = 0;
@@ -1107,14 +1330,20 @@ void CProcessTopPlugin::RefreshTick() {
     bool cpu_split_bound = m_core_class.heterogeneous
         && m_settings.cpu_view == 1
         && (mask & PtKindMask(MetricKind::Cpu)) != 0;
+    // 「退出前先停」重启抑制（X-4 治本，2026-11-25 审查）：WM_CLOSE 触发
+    // 过收尾就不再重启会话——TM 主窗 WM_CLOSE 之后没有「取消退出」这条路
+    //（OnClose 恒退出），旧 3s 抑制窗一过会话会被重新起来，退出流程一长
+    //（存配置/备份流量历史/磁盘慢）就白起一个会话留给 DllMain 兜底。单向
+    // 锁存（退出前先收已把 refresh timer 停掉，此处只是防御读）
+    bool etw_exit_cooldown = m_etw_exit_stop_started.load(std::memory_order_relaxed);
     // 设置页「重试」请求（C-1/P-3 治本，2026-11-10 审查）：Start 全程
     //（收尸 join ≤3s + 会话接管 ~300ms + 档位等待 ≤1s）在本线程执行，
     // UI 只投递不等待（阻塞的是 tick 语义线程，m_refresh_busy 门闩天然
     // 防重入；期间 UI 消息泵照常跑，设置页由 500ms 轮询看到结果）
-    if (m_io_retry_requested.exchange(false))
+    if (m_io_retry_requested.exchange(false) && !etw_exit_cooldown)
         m_etw.Start();
     if (io_bound || cpu_split_bound) {
-        if (!m_etw.IsRunning()) m_etw.Start();
+        if (!m_etw.IsRunning() && !etw_exit_cooldown) m_etw.Start();
         m_etw_idle_since = 0;
         // tid→pid 表转交（§4.2 归因数据源；每拍一次，便宜）
         m_etw.UpdateThreadTable(m_metrics.TakeThreadTable());
@@ -1369,6 +1598,11 @@ std::vector<std::wstring> CProcessTopPlugin::EnumerateGpuEnginesForDialog() {
         CopySnapshot(snap, valid);
         if (!snap.gpu_engtypes.empty()) return snap.gpu_engtypes;
     }
+    // B-3 兜底（2026-11-25 审查）：采集没在跑（冷态 / GPU 迟停已真停）时
+    // 用最后一次拿到的引擎表——两处都空才走一次性 PDH 查询（含 60ms 双
+    // 样本睡眠，UI 线程同步）。冷态打开设置页不再空区块，常态也不再卡 UI
+    std::vector<std::wstring> last = m_gpu.LastEngtypes();
+    if (!last.empty()) return last;
     return m_gpu.EnumerateEngines();
 }
 
@@ -1428,14 +1662,28 @@ void CProcessTopPlugin::DataRequired() {
 // DLL entry + export
 // ============================================================
 
-extern "C" BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+extern "C" BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         s_dll_hinst = (HINSTANCE)hModule;
     } else if (reason == DLL_PROCESS_DETACH) {
         // Mark shutdown BEFORE anything else: window teardown must not
         // DestroyWindow through synchronous callbacks (issue #7 discipline)
         g_shutting_down = true;
-        CProcessTopPlugin::Instance().ShutdownForDllUnload();
+        // X-3 注释治本（2026-11-25 审查 §〇，旧注释把两条分支的语境写反了）：
+        // reserved == NULL = 显式 FreeLibrary 卸载——这才是 TM 上的常走分支
+        //（main 返回 → exit() → ~CTrafficMonitorApp → ~CPluginManager →
+        // FreeLibrary，DllMain 到来时 tick/ETW/UI 线程全部活着，所以正常
+        // 退出的收尾必须前移到 WM_CLOSE 的「退出前先收」）。
+        // reserved != NULL = 进程正在退出（Win8 起 ExitProcess 先结束其它
+        // 线程、再按初始化的反序调 DllMain）——这条在 TM 上从来走不到
+        //（TM 是 FreeLibrary 正序卸载），g_ptm_exit_threads_dead 的判定
+        // 只作宿主行为变化的防御保留。
+        DWORD build = 0;
+        g_ptm_exit_threads_dead = (reserved != nullptr) && PTM_GetOSBuild(build) && build >= 9200;
+        // free_library（reserved == NULL）：代码页即将解除映射，VEH 摘除
+        // 排在收尾最后一步（X-5），理由见 ShutdownForDllUnload /
+        // UninstallCrashHandlers
+        CProcessTopPlugin::Instance().ShutdownForDllUnload(reserved == nullptr);
     }
     return TRUE;
 }

@@ -1,10 +1,10 @@
 // resource.rc - ProcessTopMonitor 插件资源
 1 ICON "src\\app.ico"
 
-// 版本信息（发版时同步 FILEVERSION 与 FileVersion/ProductVersion 四段）
+// 版本信息（发版时同步 FILEVERSION 与 FileVersion/ProductVersion 四段，以及 plugin_main.cpp GetInfo 的 TMI_VERSION）
 1 VERSIONINFO
-FILEVERSION     1,1,0,0
-PRODUCTVERSION  1,1,0,0
+FILEVERSION     1,1,1,0
+PRODUCTVERSION  1,1,1,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "deYangar"
             VALUE "FileDescription",  "TrafficMonitor plugin: per-process CPU / memory / disk IO / GPU / VRAM ranking"
-            VALUE "FileVersion",      "1.1.0.0"
+            VALUE "FileVersion",      "1.1.1.0"
             VALUE "InternalName",     "ProcessTopMonitor"
             VALUE "LegalCopyright",   "GPL-3.0"
             VALUE "OriginalFilename", "ProcessTopMonitor.dll"
             VALUE "ProductName",      "ProcessTopMonitor"
-            VALUE "ProductVersion",   "1.1.0"
+            VALUE "ProductVersion",   "1.1.1"
         END
     END
     BLOCK "VarFileInfo"
