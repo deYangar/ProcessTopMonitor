@@ -42,7 +42,7 @@ void TopAggregator::Build(const CpuMemIoMetrics& m,
     out.cpu_e_total_pct = m.cpu_split_total_pct[0];
 
     // 核型样本占比（§4.3）：sample_valid = 异构且交付窗口完整。
-    // 2026-11-16 全面板口径统一（咩咩拍板）：行值改群内归一——sp_p 分母
+    // 2026-11-16 全面板口径统一（定稿）：行值改群内归一——sp_p 分母
     // = P 群全部核时间、sp_e 分母 = E 群全部核时间（分母含 Idle/System/
     // unknown，免疫丢包与归因缺口），上限 100，与上方群摘要同基准同量纲
     //（time-based busy，非 TM Utility）；账面直接闭合：Σ行 + 其余 = 群总。
