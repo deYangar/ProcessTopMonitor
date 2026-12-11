@@ -327,6 +327,20 @@ int FindGpuAdapter(const std::vector<GpuAdapterInfo>& list, const std::wstring& 
     return hit;
 }
 
+int ResolveGpuSelection(const std::vector<GpuAdapterInfo>& list, const std::wstring& key,
+                        std::wstring* normalized) {
+    if (normalized) normalized->clear();
+    if (list.empty()) return -1;
+    if (key == kGpuAdapterAll) {
+        if (normalized) *normalized = key;
+        return -1;
+    }
+    int idx = FindGpuAdapter(list, key);
+    if (idx < 0) idx = 0;
+    if (normalized) *normalized = list[idx].key;
+    return idx;
+}
+
 int TmGpuTempOwnerAdapter(const std::vector<GpuAdapterInfo>& list) {
     // 宿主规则（OpenHardwareMonitorImp.cpp GetHardwareInfo）：NVIDIA 有
     // 就取第一块 NVIDIA，没有才看 AMD，再没有才看 Intel

@@ -25,6 +25,11 @@
 // w/h 语义（2026-11-10 方案③）：自定义窗口大小记忆（物理像素，DPI 变更
 // 由 WM_DPICHANGED 按建议矩形重记）；0=未自定义 → 窗口尺寸走 CalcLayout
 // 行数公式。行数菜单点击清 h（显式选行数 = 回行数驱动）
+// gpu 语义（2026-12-11 多显卡）：本窗显示哪块显卡（仅 kind==Gpu/Vram 有
+// 意义）。空 = 未设置 → 清单第一块；kGpuAdapterAll = 「全部 GPU」；其余
+// = 选中显卡的持久化键（PNP 硬件实例路径）。每窗独立——多窗模式下各窗
+// 可以各看一块卡。本结构原为纯数值无字符串，这是第一个字符串字段，
+// settings.json 的 windows[] 行解析随之改为引号感知
 struct WindowCfg {
     int kind = 0;          // MetricKind as int（0=Cpu 1=Mem 2=DiskIo 5=Gpu 6=Vram；7/8 已退役归 0）
     int io_view = 0;       // 0=combined 1=read 2=write（仅 kind==2 有意义）
@@ -33,6 +38,7 @@ struct WindowCfg {
     int y = INT_MIN;
     int w = 0;             // 0 = 未自定义（方案③ resize 记忆，物理像素）
     int h = 0;
+    std::wstring gpu;      // 选中显卡的持久化键（见上）
 };
 
 struct PtSettings {
@@ -121,6 +127,9 @@ struct PtSettings {
             // CalcLayout 运行时兜底（GETMINMAXINFO 拖拽期同款公式）
             if (c.w < 50 || c.w > 8192) c.w = 0;
             if (c.h < 50 || c.h > 8192) c.h = 0;
+            // 显卡键长度上限（防手改超长串）：PNP 实例路径远短于此，超了
+            // 按未设置处理
+            if (c.gpu.size() > 512) c.gpu.clear();
         }
     }
 
@@ -216,6 +225,46 @@ inline std::wstring PtFromUtf8(const std::string& s) {
     return w;
 }
 
+// 从开引号后一位起扫描 JSON 字符串到未转义的闭引号，转义反解进 raw
+//（与 PtJsonEscape 对称：\" \\ \n \r \t）。旧判断「前一个字符不是反斜杠
+// 就当闭引号」在值以转义反斜杠结尾（"\\"）时会把真正的闭引号当成被
+// 转义的——状态机按「反斜杠总是开启一个转义序列」判定。没有闭引号
+//（文件被截断）返回 false，raw 为已扫到的部分
+inline bool PtScanJsonString(const std::string& s, size_t open, std::string& raw) {
+    raw.clear();
+    for (size_t e = open + 1; e < s.size(); e++) {
+        char c = s[e];
+        if (c == '\\' && e + 1 < s.size()) {
+            char nx = s[e + 1];
+            if (nx == '"' || nx == '\\') { raw += nx; e++; continue; }
+            if (nx == 'n') { raw += '\n'; e++; continue; }
+            if (nx == 'r') { raw += '\r'; e++; continue; }
+            if (nx == 't') { raw += '\t'; e++; continue; }
+        }
+        if (c == '"') return true;
+        raw += c;
+    }
+    return false;
+}
+
+// 从 from 起找第一个不在引号内的 '}'（windows[] 行的行界）。行里有了
+// 字符串字段（WindowCfg.gpu）之后不能再假设值里没有花括号
+inline size_t PtFindRowClose(const std::string& s, size_t from) {
+    bool inq = false;
+    for (size_t i = from; i < s.size(); i++) {
+        char c = s[i];
+        if (inq) {
+            if (c == '\\' && i + 1 < s.size()) i++;
+            else if (c == '"') inq = false;
+        } else if (c == '"') {
+            inq = true;
+        } else if (c == '}') {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
 inline bool PtSaveSettings(const std::wstring& config_dir, const PtSettings& st) {
     if (config_dir.empty()) return false;
     CreateDirectoryW(config_dir.c_str(), nullptr);
@@ -265,9 +314,13 @@ inline bool PtSaveSettings(const std::wstring& config_dir, const PtSettings& st)
     fprintf(f, "  \"windows\": [\n");
     for (size_t i = 0; i < st.windows.size(); i++) {
         const WindowCfg& c = st.windows[i];
-        fprintf(f, "    {\"kind\":%d,\"io_view\":%d,\"topn\":%d,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}%s\n",
-                c.kind, c.io_view, c.topn, c.x, c.y, c.w, c.h,
-                (i + 1 < st.windows.size()) ? "," : "");
+        fprintf(f, "    {\"kind\":%d,\"io_view\":%d,\"topn\":%d,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d",
+                c.kind, c.io_view, c.topn, c.x, c.y, c.w, c.h);
+        // 显卡键：空（未设置）不写字段——没用到多显卡的机器，文件形态与
+        // 改动前逐字节一致
+        if (!c.gpu.empty())
+            fprintf(f, ",\"gpu\":\"%s\"", PtJsonEscape(PtToUtf8(c.gpu)).c_str());
+        fprintf(f, "}%s\n", (i + 1 < st.windows.size()) ? "," : "");
     }
     fprintf(f, "  ]\n");
     fprintf(f, "}\n");
@@ -329,20 +382,10 @@ inline bool PtLoadSettings(const std::wstring& config_dir, PtSettings& st) {
         if (pos == std::string::npos) return;
         pos = json.find('"', pos);
         if (pos == std::string::npos) return;
-        // B-1：转义反解（对应 PtJsonEscape）——扫描到未转义的闭引号为止
+        // B-1：转义反解——与 windows[] 行的字符串字段共用同一扫描器
+        //（PtScanJsonString）
         std::string raw;
-        for (size_t e = pos + 1; e < json.size(); e++) {
-            char c = json[e];
-            if (c == '"' && (raw.empty() || raw.back() != '\\')) break;
-            if (c == '\\' && e + 1 < json.size()) {
-                char nx = json[e + 1];
-                if (nx == '"' || nx == '\\') { raw += nx; e++; continue; }
-                if (nx == 'n') { raw += '\n'; e++; continue; }
-                if (nx == 'r') { raw += '\r'; e++; continue; }
-                if (nx == 't') { raw += '\t'; e++; continue; }
-            }
-            raw += c;
-        }
+        PtScanJsonString(json, pos, raw);
         out = PtFromUtf8(raw);
     };
 
@@ -375,8 +418,9 @@ inline bool PtLoadSettings(const std::wstring& config_dir, PtSettings& st) {
     int schema_read = 0;   // 无 schema 键 = v1/v2 旧文件，走迁移
     geti("\"schema\"", schema_read);
 
-    // windows[] 段解析：定位 "windows" → [ → 逐 {…} 行按 key 读 5 个 int
-    // （v3 起无 dock 字段）。行内无嵌套对象/转义引号，find('}') 即行界。
+    // windows[] 段解析：定位 "windows" → [ → 逐 {…} 行按 key 读 7 个 int
+    // + 1 个可选字符串（gpu，显卡键；缺键 = 空 = 未设置）。行界是引号外
+    // 的第一个 '}'（PtFindRowClose）——行里有了字符串字段，值可能含 '}'
     size_t wpos = json.find("\"windows\"");
     if (wpos != std::string::npos) {
         size_t lb = json.find('[', wpos);
@@ -385,7 +429,7 @@ inline bool PtLoadSettings(const std::wstring& config_dir, PtSettings& st) {
             for (;;) {
                 size_t ob = json.find('{', cur);
                 if (ob == std::string::npos) break;
-                size_t cb = json.find('}', ob);
+                size_t cb = PtFindRowClose(json, ob);
                 if (cb == std::string::npos) break;
                 std::string row = json.substr(ob, cb - ob + 1);
                 auto rowi = [&](const char* key, int def) {
@@ -397,6 +441,18 @@ inline bool PtLoadSettings(const std::wstring& config_dir, PtSettings& st) {
                     if (sscanf(row.c_str() + p + 1, " %d", &v) == 1) return v;
                     return def;
                 };
+                auto rowstr = [&](const char* key, std::wstring& out) {
+                    size_t p = row.find(key);
+                    if (p == std::string::npos) return false;
+                    p = row.find(':', p);
+                    if (p == std::string::npos) return false;
+                    p = row.find('"', p);
+                    if (p == std::string::npos) return false;
+                    std::string raw;
+                    PtScanJsonString(row, p, raw);
+                    out = PtFromUtf8(raw);
+                    return true;
+                };
                 WindowCfg c;
                 c.kind = rowi("\"kind\"", 0);
                 c.io_view = rowi("\"io_view\"", 0);
@@ -405,6 +461,7 @@ inline bool PtLoadSettings(const std::wstring& config_dir, PtSettings& st) {
                 c.y = rowi("\"y\"", INT_MIN);
                 c.w = rowi("\"w\"", 0);   // 缺键 = 0（未自定义，方案③）
                 c.h = rowi("\"h\"", 0);
+                rowstr("\"gpu\"", c.gpu);
                 st.windows.push_back(c);
                 cur = cb + 1;
             }

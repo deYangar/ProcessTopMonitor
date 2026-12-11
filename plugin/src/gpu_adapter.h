@@ -83,6 +83,16 @@ bool PtParseGpuCounterInstance(const wchar_t* inst, DWORD* pid_out, LUID* luid_o
 // key 为空或等于 kGpuAdapterAll 同样返回 -1。
 int FindGpuAdapter(const std::vector<GpuAdapterInfo>& list, const std::wstring& key);
 
+// 窗口配置的持久化键 → 选中下标（多显卡切换，每窗一份配置）：
+//   空串（未设置 / 旧配置）= 清单第一块；kGpuAdapterAll = -1（全部 GPU）；
+//   键匹配不上（卡拔了 / 换了插槽）= 回落第一块；清单为空恒 -1。
+// normalized 非空时带回「应写回配置的键」：当前键与正式键不一致（未
+// 设置、键失效、靠名称回退命中）时给出该项的正式键，调用方据此回写
+// 配置并落盘；无需回写时原样带回当前键。清单为空时带回空（配置原样
+// 保留，等清单就绪再解析）
+int ResolveGpuSelection(const std::vector<GpuAdapterInfo>& list, const std::wstring& key,
+                        std::wstring* normalized);
+
 // TrafficMonitor 报的 GPU 温度属于清单里哪块卡（宿主硬件监控库规则：
 // NVIDIA 优先 → AMD → Intel，各取监控库枚举到的第一块）。返回清单
 // 下标；归属确定不了（优先厂商有多张、厂商判不出、一家都没有）= -1。
