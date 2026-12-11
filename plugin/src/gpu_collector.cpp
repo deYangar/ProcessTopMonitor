@@ -9,6 +9,7 @@
 #include <pdhmsg.h>
 #include <algorithm>
 #include <cinttypes>
+#include <set>
 
 // SDK 官方 D3DKMT 查询布局（shared 头）。WDDM2.1 起 PROCESS_SEGMENT_GROUP
 // 存在且尾部参数 union 偏移恒定（WDDM2.1/3.1 编译布局一致：tail@800，
@@ -72,33 +73,25 @@ bool ValueOk(const PDH_FMT_COUNTERVALUE& v) {
     return v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA;
 }
 
-// 宽松解析（方案 §10 风险 8）: pid_1234_luid_..._phys_0_eng_0_engtype_3D —
-// 只锚定 pid_ / engtype_，其余任意。返回是否拿到了 pid。
-bool ParseEngineInstance(const std::wstring& inst, DWORD& pid, std::wstring& engtype) {
-    size_t p = inst.find(L"pid_");
-    if (p == std::wstring::npos) return false;
-    pid = (DWORD)wcstoul(inst.c_str() + p + 4, nullptr, 10);
-    if (!pid) return false;
-    engtype.clear();
-    size_t e = inst.find(L"engtype_");
-    if (e != std::wstring::npos) engtype = inst.substr(e + 8);
-    return true;
-}
+// 实例名解析在 gpu_adapter.h（PtParseGpuCounterInstance，可单测的纯函数；
+// 2026-12-11 起带出 LUID 段——多显卡分桶的依据）
 
-// pid_1234_luid_0x00000000_0x00014ab5_phys_0 → (pid, LUID)。luid 段缺失时
-// luid 置零（调用方按「仅 pid 汇总」防御）。返回是否拿到了 pid。
-bool ParsePidInstance(const std::wstring& inst, DWORD& pid, LUID& luid) {
-    luid.LowPart = luid.HighPart = 0;
-    size_t p = inst.find(L"pid_");
-    if (p == std::wstring::npos) return false;
-    pid = (DWORD)wcstoul(inst.c_str() + p + 4, nullptr, 10);
-    if (!pid) return false;
-    size_t l = inst.find(L"luid_0x", p);
-    if (l != std::wstring::npos)
-        swscanf_s(inst.c_str() + l, L"luid_0x%x_0x%x",
-                  &luid.HighPart, &luid.LowPart);
-    return true;
-}
+// tick 内按 LUID 找清单下标。清单快照是 tick 线程私有的局部副本
+struct AdapterSnap {
+    std::vector<LUID> luids;
+    bool active = false;    // false = 清单为空：不过滤（改动前的行为）
+    int Index(LUID l) const {
+        for (size_t i = 0; i < luids.size(); i++)
+            if (PtLuidEq(luids[i], l)) return (int)i;
+        return -1;
+    }
+};
+
+// tick 侧重枚举节流：清单非空时只在发现清单外的 LUID 后重枚（热插拔 /
+// 驱动重装），间隔 ≥30 秒；清单为空时（枚举失败 / 尚无硬件渲染适配器）
+// 每 60 秒重试一次——枚举会打开适配器句柄，不做每拍
+constexpr ULONGLONG kAdapterRefreshMs = 30000;
+constexpr ULONGLONG kAdapterRetryMs = 60000;
 
 // SeDebugPrivilege 一次性启用（提权宿主内可用；失败=普通进程口径，
 // 受保护进程如实缺席）。返回是否成功。token 权限是进程级的，启用后
@@ -225,6 +218,9 @@ bool GpuCollector::EnsureStarted() {
     // 2026-11-10：per-pid 显存走 D3DKMT（PROCESS_QUERY_INFORMATION），
     // SeDebug 一次启用（提权宿主内成功；非提权=dwm 等受保护进程缺席）
     if (!m_se_debug) m_se_debug = EnableSeDebug();
+    // 显卡清单首次就位要在第一拍 Tick 之前——否则首拍的实例分不了桶。
+    // 已有清单（上次采集留下的）不重枚举；G3 档没有这个维度
+    if (g != GpuGrade::G3 && Adapters().empty()) RefreshAdapters();
     if (g == GpuGrade::G1) {
         if (!OpenQuery()) {
             // C-7：失败分支经锁内写入通道
@@ -263,7 +259,8 @@ void GpuCollector::EnsureStopped() {
     StopG2();
     m_eng_cache.clear();
     m_pid_cache.clear();
-    m_engtypes.clear();
+    // 显卡清单 m_adapters 不清：生命周期独立于采集启停（迟停 / 真停后
+    // 隐藏窗还要画切换控件），下次 EnsureStarted 直接复用
     m_fmt_buf.clear();
     m_fmt_buf.shrink_to_fit();
     m_collections = 0;
@@ -364,6 +361,21 @@ bool GpuCollector::TickG2(GpuTickData& out,
                           const std::vector<DWORD>& pid_candidates) {
     if (m_g2_adapters.empty()) return false;
 
+    // 本拍的清单快照：非空 = 按适配器分桶（桶下标 = 清单下标），清单外的
+    // 适配器整块跳过；为空 = 不过滤（改动前的行为）
+    AdapterSnap snap;
+    snap.active = TakeAdapterLuids(snap.luids);
+    const size_t nbuckets = snap.luids.size();
+    std::vector<int> bi(m_g2_adapters.size(), -1);   // G2 适配器 ai → 清单下标
+    for (size_t ai = 0; ai < m_g2_adapters.size(); ai++)
+        bi[ai] = snap.active ? snap.Index(m_g2_adapters[ai].luid) : -1;
+    if (snap.active) {
+        out.adapters.resize(nbuckets);
+        for (size_t k = 0; k < nbuckets; k++) out.adapters[k].luid = snap.luids[k];
+    }
+    std::vector<double> util_by;                       // 当前 pid 在各桶的分量
+    std::vector<uint64_t> ded_by, shr_by;
+
     LARGE_INTEGER f, t;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t);
@@ -386,9 +398,19 @@ bool GpuCollector::TickG2(GpuTickData& out,
         bool pid_util_ok = false, pid_mem_ok = false;
         if (state.size() < m_g2_adapters.size())
             state.resize(m_g2_adapters.size());
+        if (snap.active) {
+            util_by.assign(nbuckets, 0.0);
+            ded_by.assign(nbuckets, 0);
+            shr_by.assign(nbuckets, 0);
+        }
 
         for (size_t ai = 0; ai < m_g2_adapters.size(); ai++) {
             G2Adapter& a = m_g2_adapters[ai];
+            if (snap.active && bi[ai] < 0) continue;   // 清单外的适配器不计
+            const int k = snap.active ? bi[ai] : -1;
+            // 本适配器的分量（顶层沿用现状的跨适配器累加；桶只记自己这一份）
+            double util_ai = 0;
+            uint64_t ded_ai = 0, shr_ai = 0;
             if (a.seg_group_ok) {
                 // ---- 显存：SEGMENT_GROUP LOCAL/NON_LOCAL（WDDM2.1+）----
                 for (int g = 0; g < 2; g++) {
@@ -401,8 +423,8 @@ bool GpuCollector::TickG2(GpuTickData& out,
                     if (D3DKMTQueryStatistics(&qg) == 0) {
                         ULONGLONG usage =
                             qg.QueryResult.ProcessSegmentGroupInformation.Usage;
-                        if (g == 0) { ded += usage; pid_mem_ok = true; }
-                        else shr += usage;
+                        if (g == 0) { ded_ai += usage; pid_mem_ok = true; }
+                        else shr_ai += usage;
                     }
                 }
             } else {
@@ -417,8 +439,8 @@ bool GpuCollector::TickG2(GpuTickData& out,
                     if (D3DKMTQueryStatistics(&qp) == 0) {
                         ULONGLONG committed =
                             qp.QueryResult.ProcessSegmentInformation.BytesCommitted;
-                        if (a.seg_aperture[s]) shr += committed;
-                        else { ded += committed; pid_mem_ok = true; }
+                        if (a.seg_aperture[s]) shr_ai += committed;
+                        else { ded_ai += committed; pid_mem_ok = true; }
                     }
                 }
             }
@@ -442,11 +464,15 @@ bool GpuCollector::TickG2(GpuTickData& out,
                 if (prev >= 0 && rt >= prev) {
                     // util% = ΣΔ_100ns / (wall_100ns × node_count) × 100（每适配器独立归一）
                     double wall_100ns = dt_us * 10.0;
-                    util_pct += (double)(rt - prev) / (wall_100ns * (double)a.node_count) * 100.0;
+                    util_ai += (double)(rt - prev) / (wall_100ns * (double)a.node_count) * 100.0;
                     pid_util_ok = true;
                 }
                 prev = rt;
             }
+            util_pct += util_ai;
+            ded += ded_ai;
+            shr += shr_ai;
+            if (k >= 0) { util_by[k] = util_ai; ded_by[k] = ded_ai; shr_by[k] = shr_ai; }
         }
         if (pid_util_ok) {
             if (util_pct < 0) util_pct = 0;
@@ -455,12 +481,23 @@ bool GpuCollector::TickG2(GpuTickData& out,
             if (util_pct > slot) slot = util_pct;
             if (util_pct > out.total_util_pct) out.total_util_pct = util_pct;
             util_any = true;
+            for (size_t k = 0; k < nbuckets; k++) {
+                double v = util_by[k] < 0 ? 0 : util_by[k];
+                double& bs = out.adapters[k].util_by_pid[pid];
+                if (v > bs) bs = v;
+                if (v > out.adapters[k].total_util_pct) out.adapters[k].total_util_pct = v;
+            }
         }
         if (pid_mem_ok) {
             out.mem_by_pid[pid] = { ded, shr };
             out.sys_dedicated += ded;
             out.sys_shared += shr;
             mem_any = true;
+            for (size_t k = 0; k < nbuckets; k++) {
+                out.adapters[k].mem_by_pid[pid] = { ded_by[k], shr_by[k] };
+                out.adapters[k].sys_dedicated += ded_by[k];
+                out.adapters[k].sys_shared += shr_by[k];
+            }
         }
         CloseHandle(hp);
     }
@@ -471,14 +508,21 @@ bool GpuCollector::TickG2(GpuTickData& out,
         else ++it;
     }
 
-    // 截断 + valid 位
+    // 截断 + valid 位（顶层与各桶同口径）
     GpuScopeConfig cfg = Scope();
     auto cap = [&](double v) { return (cfg.cap_100 && v > 100.0) ? 100.0 : v; };
     for (auto& kv : out.util_by_pid) kv.second = cap(kv.second);
     out.total_util_pct = cap(out.total_util_pct);
+    for (auto& b : out.adapters) {
+        for (auto& kv : b.util_by_pid) kv.second = cap(kv.second);
+        b.total_util_pct = cap(b.total_util_pct);
+    }
     out.util_valid = util_any;
     out.mem_valid = mem_any;
     out.sys_mem_valid = mem_any;
+    // tick 侧节流重枚举（清单为空 = 定期重试；本路径不解析实例名，发现
+    // 不了新 LUID，热插拔靠 UI 线程弹菜单前的重枚举与下次采集启动）
+    if (!snap.active) MaybeRefreshAdapters(false);
     return util_any || mem_any;
 }
 
@@ -499,6 +543,7 @@ void GpuCollector::Tick(GpuTickData& out,
     out.sys_dedicated = 0;
     out.sys_shared = 0;
     out.known_engtypes.clear();
+    out.adapters.clear();              // 桶随拍重建（TickG2 / 下方 G1 各自填）
     out.grade = m_grade;              // tick 线程自读（写者同线程，C-7 无竞争）
     out.unsupported_reason = m_grade_reason;
     out.util_valid = out.mem_valid = out.sys_mem_valid = false;
@@ -515,6 +560,16 @@ void GpuCollector::Tick(GpuTickData& out,
     // 末尾淘汰已消失 pid 的实例键
     std::unordered_set<DWORD> seen_pids;
 
+    // 本拍的显卡清单快照：非空 = 实例按 LUID 分桶，清单外的 LUID（NPU、
+    // 软件渲染器）不计；为空 = 不过滤（改动前的行为）
+    AdapterSnap snap;
+    snap.active = TakeAdapterLuids(snap.luids);
+    const size_t nbuckets = snap.luids.size();
+    if (snap.active) {
+        out.adapters.resize(nbuckets);
+        for (size_t k = 0; k < nbuckets; k++) out.adapters[k].luid = snap.luids[k];
+    }
+
     if (PdhCollectQueryData((PDH_HQUERY)m_query) != ERROR_SUCCESS)
         return;
     m_collections++;
@@ -523,16 +578,6 @@ void GpuCollector::Tick(GpuTickData& out,
     out.util_valid = true;
 
     GpuScopeConfig cfg = Scope();
-
-    // known engtypes (dynamic enumeration, sorted) for the scope UI
-    out.known_engtypes.assign(m_engtypes.begin(), m_engtypes.end());
-    std::sort(out.known_engtypes.begin(), out.known_engtypes.end());
-    // B-3（2026-11-25 审查）：留档最后一份引擎表（锁内拷贝，十几个字符串，
-    // 1s 一拍）——采集停了设置页还能用，见 LastEngtypes
-    {
-        std::lock_guard<std::mutex> lk(m_last_eng_mutex);
-        m_last_engtypes = out.known_engtypes;
-    }
 
     auto in_scope = [&](const std::wstring& eng) {
         if (cfg.all_engines || eng.empty()) return true;
@@ -545,27 +590,34 @@ void GpuCollector::Tick(GpuTickData& out,
     };
 
     // ---- GPU Engine utilization: per (pid × engtype) instances ----
+    // 本拍计入的引擎类型（现收，不再历史累积——显卡清单变化后不残留
+    // 已消失的引擎；清单外适配器的引擎类型也不进设置页的口径列表）
+    std::set<std::wstring> now_eng;
+    bool saw_unknown = false;   // 本拍出现清单外的 LUID（有新卡出现）
     std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> items;
     if (GetFormattedArray(m_cnt_util, m_fmt_buf, items)) {
         for (auto& it : items) {
             if (!ValueOk(it.FmtValue)) continue;
-            DWORD pid;
-            std::wstring eng;
             std::wstring inst = it.szName ? it.szName : L"";
             auto cached = m_eng_cache.find(inst);
-            if (cached != m_eng_cache.end()) {
-                pid = cached->second.first;
-                eng = cached->second.second;
-            } else {
-                if (!ParseEngineInstance(inst, pid, eng)) {
-                    m_eng_cache[inst] = { 0, L"" };   // negative cache
+            if (cached == m_eng_cache.end()) {
+                EngInst parsed;
+                if (!PtParseGpuCounterInstance(inst.c_str(), &parsed.pid, &parsed.luid,
+                                               &parsed.eng)) {
+                    m_eng_cache[inst] = EngInst{};   // negative cache
                     continue;
                 }
-                m_eng_cache[inst] = { pid, eng };
-                if (!eng.empty()) m_engtypes.insert(eng);
+                cached = m_eng_cache.emplace(inst, std::move(parsed)).first;
             }
+            const DWORD pid = cached->second.pid;
             if (pid) seen_pids.insert(pid);
-            if (!in_scope(eng)) continue;
+            if (!pid) continue;
+            int k = -1;
+            if (snap.active) {
+                k = snap.Index(cached->second.luid);
+                if (k < 0) { saw_unknown = true; continue; }
+            }
+            if (!in_scope(cached->second.eng)) continue;
             double v = it.FmtValue.doubleValue;
             if (v < 0) v = 0;
             // 口径（2026-10-26 用户反馈修正）：任务管理器 GPU 列是「该进程
@@ -575,9 +627,29 @@ void GpuCollector::Tick(GpuTickData& out,
             double& slot = out.util_by_pid[pid];
             if (v > slot) slot = v;
             if (v > out.total_util_pct) out.total_util_pct = v;
+            if (k >= 0) {   // 本卡桶：同口径取 max
+                GpuAdapterData& b = out.adapters[k];
+                double& bs = b.util_by_pid[pid];
+                if (v > bs) bs = v;
+                if (v > b.total_util_pct) b.total_util_pct = v;
+            }
+            if (!cached->second.eng.empty()) now_eng.insert(cached->second.eng);
         }
         for (auto& kv : out.util_by_pid) kv.second = cap(kv.second);
         out.total_util_pct = cap(out.total_util_pct);
+        for (auto& b : out.adapters) {
+            for (auto& kv : b.util_by_pid) kv.second = cap(kv.second);
+            b.total_util_pct = cap(b.total_util_pct);
+        }
+    }
+
+    // known engtypes (本拍现收，set 自带排序) for the scope UI
+    out.known_engtypes.assign(now_eng.begin(), now_eng.end());
+    // B-3（2026-11-25 审查）：留档最后一份引擎表（锁内拷贝，十几个字符串，
+    // 1s 一拍）——采集停了设置页还能用，见 LastEngtypes
+    {
+        std::lock_guard<std::mutex> lk(m_last_eng_mutex);
+        m_last_engtypes = out.known_engtypes;
     }
 
     // ---- GPU Process Memory: (pid×LUID) 枚举 + D3DKMT 真值 ----
@@ -587,33 +659,38 @@ void GpuCollector::Tick(GpuTickData& out,
     // 名保留：它是内核记账的 (pid×LUID) 视图清单，天然只含活跃视图（镜像
     // LUID 不会重复出现，DXGI 全枚举会双计）；数值改走 D3DKMT
     // PROCESS_SEGMENT_GROUP 的 Usage（VidMM 会计，与任务管理器性能页同源）。
-    std::vector<std::pair<DWORD, LUID>> gpu_pairs;
+    // 多显卡下实例名同时给出「该进程在哪块卡上有记账」，按 LUID 归桶。
+    struct PidLuid { DWORD pid; LUID luid; int bucket; };
+    std::vector<PidLuid> gpu_pairs;
     auto collect_mem = [&](void* counter) {
         if (!counter) return false;
         if (!GetFormattedArray(counter, m_fmt_buf, items)) return false;
         for (auto& it : items) {
             if (!ValueOk(it.FmtValue)) continue;
             std::wstring inst = it.szName ? it.szName : L"";
-            DWORD pid = 0;
-            LUID luid = {};
             auto cached = m_pid_cache.find(inst);
-            if (cached != m_pid_cache.end()) {
-                pid = cached->second.first;
-                luid = cached->second.second;
-            } else {
-                if (!ParsePidInstance(inst, pid, luid)) {
+            if (cached == m_pid_cache.end()) {
+                DWORD p2 = 0;
+                LUID l2 = {};
+                if (!PtParseGpuCounterInstance(inst.c_str(), &p2, &l2, nullptr)) {
                     m_pid_cache[inst] = { 0, LUID{} };   // negative cache
                     continue;
                 }
-                m_pid_cache[inst] = { pid, luid };
+                cached = m_pid_cache.emplace(inst, std::pair<DWORD, LUID>{ p2, l2 }).first;
             }
+            const DWORD pid = cached->second.first;
+            const LUID luid = cached->second.second;
             if (pid) seen_pids.insert(pid);
             if (!pid) continue;
+            int k = -1;
+            if (snap.active) {
+                k = snap.Index(luid);
+                if (k < 0) continue;   // 清单外的适配器：不计
+            }
             bool dup = false;
             for (auto& x : gpu_pairs)
-                if (x.first == pid && x.second.LowPart == luid.LowPart &&
-                    x.second.HighPart == luid.HighPart) { dup = true; break; }
-            if (!dup) gpu_pairs.push_back({ pid, luid });
+                if (x.pid == pid && PtLuidEq(x.luid, luid)) { dup = true; break; }
+            if (!dup) gpu_pairs.push_back({ pid, luid, k });
         }
         return true;
     };
@@ -624,38 +701,54 @@ void GpuCollector::Tick(GpuTickData& out,
     // 不：无清单则无 per-pid 维度，按无数据（mem_valid 维持 false 语义
     // 由调用方判定，这里仅不产数据）
     std::unordered_map<DWORD, std::pair<uint64_t, uint64_t>> mem;
+    // 每块卡自己的 per-pid 显存（桶）；顶层 mem 仍是跨卡求和
+    std::vector<std::unordered_map<DWORD, std::pair<uint64_t, uint64_t>>> mem_by(nbuckets);
     for (auto& pl : gpu_pairs) {
         // per tick open/close：几十次内核调用，微秒级；SeDebug 未启用时
         // 受保护进程（dwm 等）拒开，如实缺席
-        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pl.first);
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pl.pid);
         if (!hp) continue;
         uint64_t lo = 0, nl = 0;
-        if (QueryProcessSegmentUsage(hp, pl.second, lo, nl)) {
-            auto& slot = mem[pl.first];
+        if (QueryProcessSegmentUsage(hp, pl.luid, lo, nl)) {
+            auto& slot = mem[pl.pid];
             slot.first += lo;    // 跨 LUID 求和（进程在多 GPU 各有记账）
             slot.second += nl;
+            if (pl.bucket >= 0) {
+                auto& bs = mem_by[pl.bucket][pl.pid];
+                bs.first += lo;
+                bs.second += nl;
+            }
         }
         CloseHandle(hp);
     }
     for (auto& kv : mem)
         out.mem_by_pid[kv.first] = { kv.second.first, kv.second.second };
+    for (size_t k = 0; k < nbuckets; k++)
+        out.adapters[k].mem_by_pid = std::move(mem_by[k]);
 
     // ---- GPU Adapter Memory (system-wide, summary line) ----
     // adapter 级计数器是 gauge 真值（与任务管理器性能页一致，实测无假账）。
-    // 实例名 luid_*_phys_N 无 pid_ 前缀——不走 pid 解析，全实例直加。
-    auto collect_adapter = [&](void* counter, uint64_t& dst) {
+    // 实例名 luid_*_phys_N 无 pid_ 前缀——按 LUID 归桶，清单外的不计。
+    auto collect_adapter = [&](void* counter, uint64_t& dst, uint64_t GpuAdapterData::*field) {
         if (!counter) return false;
         if (!GetFormattedArray(counter, m_fmt_buf, items)) return false;
         for (auto& it : items) {
             if (!ValueOk(it.FmtValue)) continue;
             double v = it.FmtValue.doubleValue;
-            if (v > 0) dst += (uint64_t)v;
+            if (v <= 0) continue;
+            LUID luid = {};
+            PtParseGpuCounterInstance(it.szName ? it.szName : L"", nullptr, &luid, nullptr);
+            int k = snap.active ? snap.Index(luid) : -1;
+            if (snap.active && k < 0) continue;   // NPU / 软件渲染器的适配器显存
+            dst += (uint64_t)v;
+            if (k >= 0) out.adapters[k].*field += (uint64_t)v;
         }
         return true;
     };
     uint64_t adapt_ded = 0, adapt_shr = 0;
-    bool adapt_ok = collect_adapter(m_cnt_adapt_ded, adapt_ded);
-    if (m_cnt_adapt_shared) collect_adapter(m_cnt_adapt_shared, adapt_shr);
+    bool adapt_ok = collect_adapter(m_cnt_adapt_ded, adapt_ded, &GpuAdapterData::sys_dedicated);
+    if (m_cnt_adapt_shared)
+        collect_adapter(m_cnt_adapt_shared, adapt_shr, &GpuAdapterData::sys_shared);
     if (adapt_ok) {
         out.sys_mem_valid = true;
         out.sys_dedicated += adapt_ded;
@@ -666,18 +759,27 @@ void GpuCollector::Tick(GpuTickData& out,
             out.sys_dedicated += kv.second.first;
             out.sys_shared += kv.second.second;
         }
+        for (auto& b : out.adapters)
+            for (auto& kv : b.mem_by_pid) {
+                b.sys_dedicated += kv.second.first;
+                b.sys_shared += kv.second.second;
+            }
         out.sys_mem_valid = out.mem_valid;
     }
 
     // P-1 治本收尾：清掉本拍未出现的 pid 实例键（PDH 实例随进程退出即
-    // 消失，键继续挂着只会积灰）；负缓存项（pid=0，解析失败，如适配器
-    // 级实例名）保留——清了每拍重新解析失败再负缓存，纯抖动
+    // 消失，键继续挂着只会积灰）；负缓存项（pid=0，解析失败）保留——
+    // 清了每拍重新解析失败再负缓存，纯抖动
     for (auto it = m_eng_cache.begin(); it != m_eng_cache.end();)
-        it = (it->second.first && !seen_pids.count(it->second.first))
+        it = (it->second.pid && !seen_pids.count(it->second.pid))
                  ? m_eng_cache.erase(it) : ++it;
     for (auto it = m_pid_cache.begin(); it != m_pid_cache.end();)
         it = (it->second.first && !seen_pids.count(it->second.first))
                  ? m_pid_cache.erase(it) : ++it;
+
+    // 清单维护：出现了清单外的 LUID（eGPU 热插拔 / 驱动重装后 LUID 变了）
+    // → 节流重枚举；清单为空 → 定期重试。枚举会打开适配器句柄，不每拍做
+    MaybeRefreshAdapters(snap.active && saw_unknown);
 }
 
 // ============================================================
@@ -704,16 +806,21 @@ std::vector<std::wstring> GpuCollector::EnumerateEngines() {
         std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> items;
         std::vector<BYTE> buf;
         if (GetFormattedArray(c, buf, items)) {
-            std::unordered_set<std::wstring> set;
+            // 清单外适配器（NPU / 软件渲染器）的引擎类型不进列表——与 tick
+            // 侧 known_engtypes 同口径；清单为空时不过滤
+            std::vector<GpuAdapterInfo> list = Adapters();
+            std::set<std::wstring> set;   // set 自带排序
             for (auto& it : items) {
                 std::wstring inst = it.szName ? it.szName : L"";
                 DWORD pid = 0;
+                LUID luid = {};
                 std::wstring eng;
-                if (ParseEngineInstance(inst, pid, eng) && !eng.empty())
-                    set.insert(eng);
+                PtParseGpuCounterInstance(inst.c_str(), &pid, &luid, &eng);
+                if (!pid || eng.empty()) continue;
+                if (!list.empty() && PtLuidIndex(list, luid) < 0) continue;
+                set.insert(eng);
             }
             out.assign(set.begin(), set.end());
-            std::sort(out.begin(), out.end());
         }
     }
     if (q) PdhCloseQuery(q);
@@ -726,4 +833,44 @@ std::vector<std::wstring> GpuCollector::EnumerateEngines() {
 std::vector<std::wstring> GpuCollector::LastEngtypes() const {
     std::lock_guard<std::mutex> lk(m_last_eng_mutex);
     return m_last_engtypes;
+}
+
+// ============================================================
+// 显卡清单（2026-12-11，多显卡切换）
+// ============================================================
+
+std::vector<GpuAdapterInfo> GpuCollector::Adapters() const {
+    std::lock_guard<std::mutex> lk(m_adp_mutex);
+    return m_adapters;
+}
+
+std::vector<GpuAdapterInfo> GpuCollector::RefreshAdapters() {
+    // D3DKMT 枚举在锁外做（持锁路径不做重活；实测一整轮 0.053 ms）
+    bool enum_ok = false;
+    std::vector<GpuAdapterInfo> list = QueryGpuAdapterList(&enum_ok);
+    m_adp_enum_tick.store(GetTickCount64());
+    std::lock_guard<std::mutex> lk(m_adp_mutex);
+    // 枚举调用失败：保留旧清单（可能是瞬时失败，清了控件会闪没）；
+    // 成功但为空：这台机器上确实没有硬件渲染适配器了（卡拔光 / 只剩
+    // 软件渲染器），如实清空
+    if (enum_ok) m_adapters = std::move(list);
+    return m_adapters;
+}
+
+// tick 线程取本拍的清单 LUID 快照。返回 false = 清单为空，调用方不过滤
+bool GpuCollector::TakeAdapterLuids(std::vector<LUID>& luids) {
+    std::vector<GpuAdapterInfo> list = Adapters();
+    luids.clear();
+    for (auto& a : list) luids.push_back(a.luid);
+    return !luids.empty();
+}
+
+// tick 侧节流重枚举：saw_unknown = 本拍出现了清单外的 LUID（有新卡出现，
+// 热插拔 / 驱动重装），间隔 ≥30 秒；否则只在清单为空时定期重试（60 秒）
+void GpuCollector::MaybeRefreshAdapters(bool saw_unknown) {
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG last = m_adp_enum_tick.load();
+    ULONGLONG interval = saw_unknown ? kAdapterRefreshMs : kAdapterRetryMs;
+    if (now - last < interval) return;
+    RefreshAdapters();
 }

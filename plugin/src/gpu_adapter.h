@@ -61,9 +61,23 @@ std::vector<GpuAdapterInfo> BuildGpuAdapterList(const std::vector<RawGpuAdapter>
 // 调 API 枚举全部适配器（含被排除的）。API 不可用 / 调用失败返回 false。
 bool EnumRawGpuAdapters(std::vector<RawGpuAdapter>& raw);
 
-// 枚举 + 构建。失败或为空返回空表——调用方据此判定「不过滤、不显示
-// 控件」（等同改动前的行为）。
-std::vector<GpuAdapterInfo> QueryGpuAdapterList();
+// 枚举 + 构建。返回空表 = 调用方判定「不过滤、不显示控件」（等同改动前
+// 的行为）。enum_ok 区分两种空：false = 枚举调用失败（API 不可用 / 瞬时
+// 失败，调用方应保留旧清单）；true = 枚举成功但这台机器上确实没有硬件
+// 渲染适配器（卡被拔光 / 只有软件渲染器）。
+std::vector<GpuAdapterInfo> QueryGpuAdapterList(bool* enum_ok = nullptr);
+
+// PDH GPU 计数器实例名解析（格式无官方文档，为社区逆向 + 2026-12-11
+// 实测；各段按关键字锚定，前缀里的多余段容忍）：
+//   GPU Engine:         pid_1234_luid_0x00000000_0x000151B3_phys_0_eng_0_engtype_3D
+//   GPU Process Memory: pid_1234_luid_0x00000000_0x000151B3_phys_0
+//   GPU Adapter Memory: luid_0x00000000_0x000151B3_phys_0
+// luid 段是「高 32 位在前」（与 D3DKMT 的 LUID 一一对应，实测核对）；
+// engtype 是实例名的末段。
+// 返回是否拿到了非零 pid（没有 pid_ 段或 pid 为 0 = false）。三个出参
+// 都可传空；实例没有 luid 段时 *luid_out 归零。
+bool PtParseGpuCounterInstance(const wchar_t* inst, DWORD* pid_out, LUID* luid_out,
+                               std::wstring* engtype_out);
 
 // 清单里按持久化键找下标：键精确匹配 → 名称唯一匹配 → -1。
 // key 为空或等于 kGpuAdapterAll 同样返回 -1。

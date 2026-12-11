@@ -38,6 +38,17 @@ struct MetricView {
     bool has_value = false;  // false on the first tick (needs a delta)
 };
 
+// 每块显卡一份的 GPU / 显存视图（多显卡切换）：与采集器的显卡清单同
+// 下标，窗口按本窗选中的卡取对应那份。有效性沿用快照顶层的
+// gpu_total_valid / vram_sys_valid（整拍同一口径）
+struct GpuAdapterSnap {
+    LUID luid = {};
+    MetricView gpu, vram;
+    double total_util_pct = 0;         // 本卡系统级，clamped
+    uint64_t sys_dedicated = 0;        // 本卡 adapter memory
+    uint64_t sys_shared = 0;
+};
+
 struct MetricsSnapshot {
     MetricView cpu, mem, io, io_read, io_write, gpu, vram;
     // 核型拆分视图（§5）：异构机器上随快照构建，同构机器恒
@@ -71,6 +82,10 @@ struct MetricsSnapshot {
     GpuGrade gpu_grade = GpuGrade::G3;
     std::wstring gpu_reason;             // G3 display reason
     std::vector<std::wstring> gpu_engtypes;   // dynamic engine list (menu)
+    // 顶层 gpu / vram 视图与上面几个汇总值 = 清单内全部显卡的合计（利用率
+    // 跨卡取 max、显存跨卡相加），即「全部 GPU」视图；每块显卡单独一份在
+    // gpus[]（采集器清单为空时为空表，此时顶层 = 全部实例）
+    std::vector<GpuAdapterSnap> gpus;
     int tm_gpu_usage = -1;               // host TM whole-GPU value (G3 summary fallback)
     // 宿主传感器（M3-3 L0 白拿；0 = TM 未启用该项监控 → 摘要行自动隐藏）
     int tm_cpu_temp = 0;

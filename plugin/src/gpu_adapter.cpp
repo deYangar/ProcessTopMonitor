@@ -268,12 +268,49 @@ std::vector<GpuAdapterInfo> BuildGpuAdapterList(const std::vector<RawGpuAdapter>
     return out;
 }
 
-std::vector<GpuAdapterInfo> QueryGpuAdapterList() {
+std::vector<GpuAdapterInfo> QueryGpuAdapterList(bool* enum_ok) {
     std::vector<RawGpuAdapter> raw;
-    if (!EnumRawGpuAdapters(raw)) return {};
+    if (!EnumRawGpuAdapters(raw)) {
+        if (enum_ok) *enum_ok = false;
+        return {};
+    }
+    if (enum_ok) *enum_ok = true;
     std::vector<GpuAdapterInfo> list = BuildGpuAdapterList(raw);
     ApplyTestKeep(list);
     return list;
+}
+
+bool PtParseGpuCounterInstance(const wchar_t* inst, DWORD* pid_out, LUID* luid_out,
+                               std::wstring* engtype_out) {
+    if (pid_out) *pid_out = 0;
+    if (luid_out) luid_out->HighPart = luid_out->LowPart = 0;
+    if (engtype_out) engtype_out->clear();
+    if (!inst) return false;
+    std::wstring s(inst);
+    size_t p = s.find(L"pid_");
+    size_t from = (p == std::wstring::npos) ? 0 : p;
+    bool has_pid = false;
+    if (p != std::wstring::npos) {
+        DWORD pid = (DWORD)wcstoul(s.c_str() + p + 4, nullptr, 10);
+        if (pid_out) *pid_out = pid;
+        has_pid = pid != 0;
+    }
+    size_t l = s.find(L"luid_0x", from);
+    if (l != std::wstring::npos && luid_out) {
+        // "luid_0x" 共 7 个字符；偏移少一位会读到 'x'，高 32 位恒为 0
+        //（双卡机器 LUID 高位恰好都是 0，实机对拍发现不了，单测抓到）
+        LUID luid = {};
+        luid.HighPart = (LONG)wcstoul(s.c_str() + l + 7, nullptr, 16);
+        size_t u = s.find(L"_0x", l + 7);
+        if (u != std::wstring::npos)
+            luid.LowPart = (DWORD)wcstoul(s.c_str() + u + 3, nullptr, 16);
+        *luid_out = luid;
+    }
+    size_t e = s.find(L"engtype_", from);
+    // engtype 是实例名的末段（实测格式如此），值本身可含下划线与数字
+    //（Video_Processing、JPEG_Decode_1）——取到末尾
+    if (e != std::wstring::npos && engtype_out) *engtype_out = s.substr(e + 8);
+    return has_pid;
 }
 
 int FindGpuAdapter(const std::vector<GpuAdapterInfo>& list, const std::wstring& key) {

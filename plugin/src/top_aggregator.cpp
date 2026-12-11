@@ -15,6 +15,10 @@ struct Acc {
     double io_r = 0, io_w = 0;
     double gpu = 0;              // %, scope+clamp applied by gpu_collector
     uint64_t vram_ded = 0, vram_shared = 0;
+    // 每块显卡一份的 GPU / 显存（下标 = GpuTickData::adapters 下标；采集器
+    // 清单为空时为空表）。利用率同名进程取 max、显存相加，与顶层同口径
+    std::vector<double> gpu_by;
+    std::vector<uint64_t> vram_ded_by, vram_shared_by;
     // 核型样本占比（§4.3：本群核时间/群全部核时间 ×100，群内容量口径，
     // 2026-11-16 统一：与群摘要同基准，上限 100）
     double cpu_p = 0, cpu_e = 0;
@@ -31,6 +35,7 @@ void TopAggregator::Build(const CpuMemIoMetrics& m,
     out.cpu.rows.clear(); out.mem.rows.clear();
     out.io.rows.clear(); out.io_read.rows.clear(); out.io_write.rows.clear();
     out.gpu.rows.clear(); out.vram.rows.clear();
+    out.gpus.clear();   // 每块显卡的视图（多显卡），本拍重建
     out.cpu_p.rows.clear(); out.cpu_e.rows.clear(); out.cpu_pe.rows.clear();
     out.cpu_total_pct = m.cpu_total_pct;
     out.mem_total = m.mem_total;
@@ -70,6 +75,10 @@ void TopAggregator::Build(const CpuMemIoMetrics& m,
     std::unordered_map<std::wstring, size_t> by_name;
     merged.reserve(m.procs.size());
     bool etw_exact = io_delta && io_delta->valid && io_dt > 0;
+    // 当前进程在各块显卡上的分量（多显卡；采集器清单为空时不用）。
+    // 循环外声明、每轮 assign，容量复用不重新分配
+    std::vector<double> gpu_by;
+    std::vector<uint64_t> vd_by, vs_by;
 
     for (const auto& p : m.procs) {
         double io_r = p.io_read_bps, io_w = p.io_write_bps;
@@ -101,6 +110,26 @@ void TopAggregator::Build(const CpuMemIoMetrics& m,
                 vram_s = gm->second.second;
             }
         }
+        if (gpu && !gpu->adapters.empty()) {
+            size_t n = gpu->adapters.size();
+            gpu_by.assign(n, 0.0);
+            vd_by.assign(n, 0);
+            vs_by.assign(n, 0);
+            for (size_t k = 0; k < n; k++) {
+                const GpuAdapterData& b = gpu->adapters[k];
+                auto gu2 = b.util_by_pid.find(p.pid);
+                if (gu2 != b.util_by_pid.end()) gpu_by[k] = gu2->second;
+                auto gm2 = b.mem_by_pid.find(p.pid);
+                if (gm2 != b.mem_by_pid.end()) {
+                    vd_by[k] = gm2->second.first;
+                    vs_by[k] = gm2->second.second;
+                }
+            }
+        } else {
+            gpu_by.clear();
+            vd_by.clear();
+            vs_by.clear();
+        }
         const std::wstring& key = p.name;
         if (key.empty()) continue;   // unnamed protected rows (no name to merge by)
         auto it = by_name.find(key);
@@ -117,6 +146,9 @@ void TopAggregator::Build(const CpuMemIoMetrics& m,
             a.gpu = gpu_pct;
             a.vram_ded = vram_d;
             a.vram_shared = vram_s;
+            a.gpu_by = gpu_by;
+            a.vram_ded_by = vd_by;
+            a.vram_shared_by = vs_by;
             a.cpu_p = sp_p;
             a.cpu_e = sp_e;
             merged.push_back(std::move(a));
@@ -133,6 +165,18 @@ void TopAggregator::Build(const CpuMemIoMetrics& m,
             if (gpu_pct > a.gpu) a.gpu = gpu_pct;
             a.vram_ded += vram_d;
             a.vram_shared += vram_s;
+            if (!gpu_by.empty()) {
+                if (a.gpu_by.size() < gpu_by.size()) {
+                    a.gpu_by.resize(gpu_by.size(), 0.0);
+                    a.vram_ded_by.resize(gpu_by.size(), 0);
+                    a.vram_shared_by.resize(gpu_by.size(), 0);
+                }
+                for (size_t k = 0; k < gpu_by.size(); k++) {
+                    if (gpu_by[k] > a.gpu_by[k]) a.gpu_by[k] = gpu_by[k];
+                    a.vram_ded_by[k] += vd_by[k];
+                    a.vram_shared_by[k] += vs_by[k];
+                }
+            }
             // 核型占比按同名进程累加（分母统一本群核时间，群内可加）
             a.cpu_p += sp_p;
             a.cpu_e += sp_e;
@@ -297,6 +341,28 @@ void TopAggregator::Build(const CpuMemIoMetrics& m,
         return (double)(cfg.vram_with_shared ? a->vram_ded + a->vram_shared
                                              : a->vram_ded);
     }, vram_ok, no_aux);
+    // 每块显卡各出一份 GPU / 显存视图（多显卡切换）：行值取该卡桶里的
+    // 分量，排序 / 截断 Top N 与顶层同一套 fill。有效性沿用顶层——桶没有
+    // 独立的 valid 位
+    if (gpu && !gpu->adapters.empty()) {
+        size_t n = gpu->adapters.size();
+        out.gpus.resize(n);
+        for (size_t k = 0; k < n; k++) {
+            GpuAdapterSnap& s = out.gpus[k];
+            s.luid = gpu->adapters[k].luid;
+            s.total_util_pct = gpu->adapters[k].total_util_pct;
+            s.sys_dedicated = gpu->adapters[k].sys_dedicated;
+            s.sys_shared = gpu->adapters[k].sys_shared;
+            fill(s.gpu, [k](const Acc* a) {
+                return k < a->gpu_by.size() ? a->gpu_by[k] : 0.0;
+            }, gpu_ok, no_aux);
+            fill(s.vram, [k, &cfg](const Acc* a) {
+                if (k >= a->vram_ded_by.size()) return 0.0;
+                uint64_t d = a->vram_ded_by[k], sh = a->vram_shared_by[k];
+                return (double)(cfg.vram_with_shared ? d + sh : d);
+            }, vram_ok, no_aux);
+        }
+    }
 
     // totals for the summary line
     if (etw_exact) {

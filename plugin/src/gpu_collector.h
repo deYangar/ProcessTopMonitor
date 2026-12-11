@@ -25,9 +25,17 @@
 // 早期实现按引擎求和再截断，会把并发引擎叠成 100%（用户实测 WorkBuddy
 // 长期顶格），已废弃；gpu_cap_100 字段保留但不再影响口径。
 //
+// 多显卡（2026-12-11）：实例名里的 LUID 段标识数据属于哪块显卡。清单
+//（gpu_adapter.h，硬件渲染适配器）非空时采集按 LUID 分桶，每块卡各出
+// 一份 GpuAdapterData；清单外适配器（NPU、软件渲染器）的实例不计入任何
+// 桶。清单为空（枚举不了 / 这台机器没有硬件渲染适配器）时不过滤，等同
+// 改动前的行为。顶层的 util_by_pid 等字段 = 清单内全部显卡的汇总。
+//
 // Threads: PDH query handles live on the tick thread only (EnsureStarted /
 // Tick / EnsureStopped all called there). Configure() may be called from the
-// UI thread (options/menu) — guarded by a critical section.
+// UI thread (options/menu) — guarded by a critical section. 显卡清单
+// m_adapters 是 tick 写（RefreshAdapters）/ UI 读（画控件、弹菜单）的
+// 跨线程触点，m_adp_mutex 包住；D3DKMT 枚举调用在锁外做。
 // ============================================================
 #include <windows.h>
 #include <string>
@@ -37,6 +45,7 @@
 #include <mutex>
 #include <atomic>
 #include <cstdint>
+#include "gpu_adapter.h"
 
 enum class GpuGrade { G1, G2, G3 };
 
@@ -53,20 +62,36 @@ struct GpuScopeConfig {
     }
 };
 
+// 一块显卡的采集结果。GpuTickData::adapters 与采集器的显卡清单同下标
+//（同拍内取同一份清单快照），下标即切换控件里的选项序号。没有独立的
+// valid 位——数据有效性沿用 GpuTickData 顶层的三个 valid 位
+struct GpuAdapterData {
+    LUID luid = {};
+    std::unordered_map<DWORD, double> util_by_pid;                        // %
+    std::unordered_map<DWORD, std::pair<uint64_t, uint64_t>> mem_by_pid;  // (dedicated, shared)
+    double total_util_pct = 0;            // 本卡系统级，clamped
+    uint64_t sys_dedicated = 0;           // 本卡 adapter memory
+    uint64_t sys_shared = 0;
+};
+
 // One collection result (tick thread -> snapshot via the aggregator).
 struct GpuTickData {
     bool util_valid = false;             // needs 2 collections (range counter)
     bool mem_valid = false;              // raw counter: valid from the 1st collection
     bool sys_mem_valid = false;          // adapter-memory counters present
-    // per-pid values with the scope + clamp already applied:
+    // per-pid values with the scope + clamp already applied. 清单非空时 =
+    // 清单内全部显卡的汇总（利用率跨卡取 max，显存跨卡相加）；清单为空
+    // 时 = 全部实例（改动前的行为）
     std::unordered_map<DWORD, double> util_by_pid;                       // %
     std::unordered_map<DWORD, std::pair<uint64_t, uint64_t>> mem_by_pid; // (dedicated, shared)
     double total_util_pct = 0;           // system-wide, same scope, clamped
     uint64_t sys_dedicated = 0;          // adapter memory (summary line)
     uint64_t sys_shared = 0;
-    std::vector<std::wstring> known_engtypes;   // dynamic enumeration (sorted)
+    std::vector<std::wstring> known_engtypes;   // 本拍计入的引擎类型（排序）
     GpuGrade grade = GpuGrade::G3;
     std::wstring unsupported_reason;     // G3 display reason
+    // 每块显卡一份；清单为空时为空表
+    std::vector<GpuAdapterData> adapters;
 };
 
 class MetricsCollector;
@@ -115,7 +140,18 @@ public:
     // 打开设置页不再依赖 UI 线程临时 PDH 查询（含 60ms 双样本睡眠）
     std::vector<std::wstring> LastEngtypes() const;
 
+    // ---- 显卡清单（2026-12-11，多显卡切换）----
+    // 当前清单副本（UI 线程：画头部控件 / 弹菜单 / 设置页下拉）。锁内拷贝
+    std::vector<GpuAdapterInfo> Adapters() const;
+    // 同步重枚举并替换清单，返回新清单副本。tick 线程（采集启动时、发现
+    // 清单外的 LUID）与 UI 线程（弹菜单前）都会调：D3DKMT 调用在锁外做。
+    // 枚举调用失败时保留旧清单（可能是瞬时失败）；枚举成功但为空才清空
+    std::vector<GpuAdapterInfo> RefreshAdapters();
+
 private:
+    // tick 线程私有：本拍的清单 LUID 快照与节流重枚举（Tick 内调）
+    bool TakeAdapterLuids(std::vector<LUID>& luids);   // false = 清单为空，不过滤
+    void MaybeRefreshAdapters(bool saw_unknown);        // 清单外 LUID / 清单为空
     bool OpenQuery();                  // tick thread (G1)
     void CloseQuery();                 // tick thread (G1)
     bool InitG2();                     // tick thread (G2): gdi32 + adapters
@@ -142,6 +178,14 @@ private:
     mutable std::mutex m_last_eng_mutex;
     std::vector<std::wstring> m_last_engtypes;
 
+    // 显卡清单：tick 写 / UI 读，m_adp_mutex 包住全部触点。生命周期独立于
+    // 采集启停——EnsureStopped 不清（隐藏窗还要画切换控件）
+    mutable std::mutex m_adp_mutex;
+    std::vector<GpuAdapterInfo> m_adapters;
+    // 上次枚举时刻（GetTickCount64）：tick 侧重枚举的节流基准。tick 线程
+    // 写 / UI 线程也写，原子
+    std::atomic<ULONGLONG> m_adp_enum_tick{ 0 };
+
     void* m_query = nullptr;                     // PDH_HQUERY
     void* m_cnt_util = nullptr;                  // GPU Engine Utilization Percentage
     void* m_cnt_mem_ded = nullptr;               // GPU Process Memory Dedicated/Local Usage
@@ -156,11 +200,15 @@ private:
     bool m_se_debug = false;                     // SeDebugPrivilege 状态（EnsureStarted 一次启用）
 
     // instance-name parse caches (tick thread only): instance -> pid/engtype
-    std::unordered_map<std::wstring, std::pair<DWORD, std::wstring>> m_eng_cache;
+    struct EngInst {
+        DWORD pid = 0;
+        std::wstring eng;
+        LUID luid = {};
+    };
+    std::unordered_map<std::wstring, EngInst> m_eng_cache;
     // instance -> (pid, LUID)。LUID 为 0 表示实例名里没有 luid 段（只按
     // pid 汇总，老格式防御）
     std::unordered_map<std::wstring, std::pair<DWORD, LUID>> m_pid_cache;
-    std::unordered_set<std::wstring> m_engtypes;
 
     std::vector<BYTE> m_fmt_buf;                 // reused formatted-array buffer
 
