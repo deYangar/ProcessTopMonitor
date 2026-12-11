@@ -335,8 +335,10 @@ void PtScrollBy(HWND hwnd, int dy) {
 
 // U-1（2026-11-25 审查）：Tab / Shift+Tab 把焦点移到可视区外时滚入。
 // 可视下界扣掉固定底部的按钮栏（Sc(26)+Sc(14)+底缝）；按钮自身不在滚动
-// 内容里、永远可见，跳过。调用时机 = IsDialogMessageW 消化完键盘导航
-//（Tab 消化在它内部，截不到消息本身），此时焦点已落位
+// 内容里、永远可见，跳过。调用时机 = IsDialogMessageW 消化完**键盘**消息
+//（Tab 消化在它内部，截不到消息本身），此时焦点已落位。鼠标消息（滚轮 /
+// 拖滚动条 / 点击）之后不调：用户刚把页面滚走，焦点控件出了上缘是正常的，
+// 再滚回来就成了「滚不下去、一滚就被拽回」（2026-12-11 修）
 void PtEnsureFocusedVisible(HWND hwnd) {
     if (!PtVScrollVisible(hwnd)) return;
     HWND f = GetFocus();
@@ -346,6 +348,11 @@ void PtEnsureFocusedVisible(HWND hwnd) {
     RECT rc;
     if (!GetWindowRect(f, &rc)) return;
     MapWindowPoints(HWND_DESKTOP, hwnd, (LPPOINT)&rc, 2);
+    // 控件矩形是滚动后的客户坐标（PtLayout / ScrollWindowEx 已减过 y_off），
+    // 可视区按内容坐标算——先把控件换回内容坐标再比（2026-12-11 修：原先
+    // 两套坐标直接比，焦点控件只要落在「已滚出上缘」那段高度里就被判成滚出
+    // 上缘、页面被拉回顶部；滚入时阈值又偏掉一个 y_off，只滚进半截）
+    OffsetRect(&rc, 0, g_st.y_off);
     RECT crc;
     GetClientRect(hwnd, &crc);
     int vis_top = g_st.y_off;
@@ -1304,8 +1311,12 @@ ITMPlugin::OptionReturn PtShowOptionsDialog(HWND hParent) {
             DispatchMessageW(&msg);
         } else if (IsDialogMessageW(hwnd, &msg)) {
             // U-1（2026-11-25 审查）：Tab/Shift+Tab 的导航消化在这里——
-            // 焦点可能已落到可视区外（滚出上缘 / 被底部按钮栏盖住），滚回
-            PtEnsureFocusedVisible(hwnd);
+            // 焦点可能已落到可视区外（滚出上缘 / 被底部按钮栏盖住），滚回。
+            // 只认键盘消息：IsDialogMessageW 对滚轮、WM_VSCROLL 等一样返回
+            // TRUE，原先每条都跟一次「焦点滚入」，用户一滚页面就被拽回焦点
+            // 控件处（2026-12-11 修）
+            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+                PtEnsureFocusedVisible(hwnd);
         } else {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
