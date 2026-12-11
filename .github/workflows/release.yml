@@ -51,7 +51,7 @@ jobs:
              /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WINDLL /Isrc \
              /FeProcessTopMonitor.dll \
              src/metrics_collector.cpp src/etw_file_collector.cpp src/core_class_mapper.cpp \
-             src/gpu_collector.cpp src/top_aggregator.cpp src/top_list_window.cpp \
+             src/gpu_collector.cpp src/gpu_adapter.cpp src/top_aggregator.cpp src/top_list_window.cpp \
              src/window_manager.cpp src/options_dialog.cpp src/plugin_main.cpp src/i18n.cpp \
              /link /DLL /DEBUG /MAP /OPT:REF \
              gdi32.lib user32.lib shell32.lib dwmapi.lib advapi32.lib tdh.lib \
@@ -75,7 +75,7 @@ jobs:
              /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WINDLL /Isrc \
              /FeProcessTopMonitor_x86.dll \
              src/metrics_collector.cpp src/etw_file_collector.cpp src/core_class_mapper.cpp \
-             src/gpu_collector.cpp src/top_aggregator.cpp src/top_list_window.cpp \
+             src/gpu_collector.cpp src/gpu_adapter.cpp src/top_aggregator.cpp src/top_list_window.cpp \
              src/window_manager.cpp src/options_dialog.cpp src/plugin_main.cpp src/i18n.cpp \
              /link /DLL /DEBUG /MAP /OPT:REF \
              gdi32.lib user32.lib shell32.lib dwmapi.lib advapi32.lib tdh.lib \
