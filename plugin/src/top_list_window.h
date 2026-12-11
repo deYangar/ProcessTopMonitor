@@ -51,6 +51,10 @@ public:
     // opacity 10-100. Idempotent; call before/while showing.
     void ApplyBackdrop(int effect, int opacity);
 
+    // 不透明档的圆角靠窗口区域（普通窗口没有逐像素 alpha）。区域固定在
+    // 窗口坐标里，窗口尺寸一变必须重建——否则窗口被裁在上一次建区域的尺寸里
+    void ApplyOpaqueRegion(int w, int h);
+
     // Push a fresh snapshot (already copied under the plugin data lock by
     // the caller) and refresh the display (dirty-check gated repaint).
     void UpdateFromSnapshot(const MetricsSnapshot& snap, MetricKind kind,
@@ -250,7 +254,10 @@ private:
     std::vector<std::pair<DWORD, long long>> m_dirty_sig;
 
     // backdrop state (PNM-inherited semantics)
-    int m_backdrop_mode = 0;          // 0=not-yet 1=layered
+    // -1 = 还没设置过。不能拿 0 兼作「未设置」：0 正是不透明档的目标值，
+    // 首次设成不透明档会被幂等早退吞掉（圆角区域建不建全看启动时序）
+    int m_backdrop_mode = -1;         // -1=未设置 0=普通窗口（不透明档）1=layered
+    int m_rgn_w = 0, m_rgn_h = 0;     // 当前窗口区域对应的客户区尺寸（0 = 没有区域）
     int m_backdrop_effect = 0;
     int m_backdrop_opacity = 100;
     bool m_acrylic_active = false;

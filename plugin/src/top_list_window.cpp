@@ -703,6 +703,15 @@ LRESULT CTopListWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             && IsWindowVisible(m_hwnd)) {
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
+        // 不透明档的窗口区域固定在窗口坐标里：窗口尺寸一变就得跟着重建
+        //（2026-12-11 实测：创建时按 300x400 建的区域，窗口放大到 450x564
+        // 后右下整块被裁掉——150% 缩放下不透明档只显示左上角）
+        if (p && !(p->flags & SWP_NOSIZE) && m_rgn_w > 0) {
+            RECT rc;
+            GetClientRect(m_hwnd, &rc);
+            if (rc.right != m_rgn_w || rc.bottom != m_rgn_h)
+                ApplyOpaqueRegion(rc.right, rc.bottom);
+        }
         // 拖动/跟随移动中的实时反色（PNM AnchorJudgeThrottled 同款语义，
         // 2026-11-07 用户反馈「拖动自动反转颜色」补齐）：移动事件流上
         // 150ms 节流截屏判定——否则静止期路径在拖动中每拍都走「矩形
@@ -1219,6 +1228,7 @@ void CTopListWindow::ApplyBackdrop(int effect, int opacity) {
 
     if (target == 1) {
         SetWindowRgn(m_hwnd, nullptr, FALSE);
+        m_rgn_w = m_rgn_h = 0;
         LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
         m_noise_acrylic = (effect == 0);
@@ -1244,9 +1254,7 @@ void CTopListWindow::ApplyBackdrop(int effect, int opacity) {
     } else {
         RECT rc;
         GetClientRect(m_hwnd, &rc);
-        HRGN rgn = CreateRoundRectRgn(0, 0, rc.right, rc.bottom,
-                                      CORNER_RADIUS * 2, CORNER_RADIUS * 2);
-        SetWindowRgn(m_hwnd, rgn, FALSE);
+        ApplyOpaqueRegion(rc.right, rc.bottom);
         DestroyBlurLayer();
     }
 
@@ -1260,6 +1268,19 @@ void CTopListWindow::ApplyBackdrop(int effect, int opacity) {
     if (content_change) m_cov_dirty = true;
     m_last_snap_rect = {};
     InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CTopListWindow::ApplyOpaqueRegion(int w, int h) {
+    if (!m_hwnd || w <= 0 || h <= 0) return;
+    HRGN rgn = CreateRoundRectRgn(0, 0, w, h, CORNER_RADIUS * 2, CORNER_RADIUS * 2);
+    if (!rgn) return;
+    if (SetWindowRgn(m_hwnd, rgn, FALSE)) {
+        // 成功后区域归系统所有；失败要自己收，否则每次调用泄漏一个
+        m_rgn_w = w;
+        m_rgn_h = h;
+        return;
+    }
+    DeleteObject(rgn);
 }
 
 void CTopListWindow::ApplyClickThrough(bool on) {
