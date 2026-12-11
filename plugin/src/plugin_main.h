@@ -123,6 +123,15 @@ public:
     GpuScopeConfig GpuScope() const { return m_settings.GpuScope(); }
     void ApplyGpuScope(const GpuScopeConfig& cfg);
 
+    // ---- 显卡清单（多显卡切换，UI 线程）----
+    // 当前清单副本；refresh=true 先同步重枚举（弹菜单 / 开设置页前用，
+    // 保证列表是当下系统里的显卡）。枚举一整轮实测 0.053 ms
+    std::vector<GpuAdapterInfo> GpuAdapters(bool refresh);
+    uint32_t GpuAdapterGeneration() const { return m_gpu.AdapterGeneration(); }
+    // 单窗时把那扇窗切到指定显卡（设置页下拉用）：key = 持久化键或
+    // kGpuAdapterAll。多窗时无操作（设置页此时该控件禁用）
+    void ApplyWindowGpu(const std::wstring& key);
+
     // ---- M4 选项对话框接缝（对话框只经这些通道访问插件内部）----
     GpuGrade GpuCollectorGrade() const { return m_gpu.Grade(); }
     // C-7 治本（2026-11-10 审查）：reason 是 wstring，tick 重探测写 /

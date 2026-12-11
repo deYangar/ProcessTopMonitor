@@ -45,6 +45,8 @@ enum {
     IDC_CPUVIEW_CBO,          // CPU 视图形态（合并方案 D1：仅异构机器创建）
     IDC_TOPMOST_CHK = 1075,   // 常驻悬浮窗置顶（2026-11-10 方案②）
     IDC_CLICKTHRU_CHK,        // 鼠标穿透（方案④；取消穿透唯一入口在此）
+    IDC_GPU_ADAPTER_CBO = 1080,   // 显示哪块显卡（多显卡；仅单窗时启用）
+    IDC_GPU_ADAPTER_HINT,         // 禁用时的提示（多窗 / 零窗）
 };
 
 // ---- 对话框会话状态（单开，模态期内独占）----
@@ -76,6 +78,11 @@ struct PtDlgState {
     int content_h = 0;             // 滚动内容总高（基线坐标，按钮行上缘+余量）
     int y_off = 0;                 // 当前垂直滚动偏移（0=顶部）
     std::vector<PtDlgItem> items;  // 子控件基线与锚点（WM_CREATE 尾部采集）
+    // 显示哪块显卡（多显卡）：打开时的显卡清单与那扇窗当前的键，确定时
+    // 比对；enabled 仅在单个悬浮窗 + 硬件显卡 ≥2 块时为 true
+    std::vector<GpuAdapterInfo> gpu_adapters;
+    std::wstring gpu_sel_orig;
+    bool gpu_cbo_enabled = false;
     bool changed = false;
 } g_st;
 
@@ -393,6 +400,48 @@ void PtPresetEngines(HWND dlg, int preset) {
     }
 }
 
+// ---- GPU 显示哪块显卡（多显卡）：填下拉 + 启用态 ----
+// 仅单个悬浮窗时启用可改（改的就是那扇窗）；多个悬浮窗时禁用并提示去
+// 对应悬浮窗上右键改——每窗各选各的卡，这里说不清改的是哪个窗
+void PtFillGpuAdapter(HWND dlg) {
+    CProcessTopPlugin& plugin = CProcessTopPlugin::Instance();
+    HWND cbo = GetDlgItem(dlg, IDC_GPU_ADAPTER_CBO);
+    HWND hint = GetDlgItem(dlg, IDC_GPU_ADAPTER_HINT);
+    if (!cbo || !hint) return;
+    // 开设置页前同步重枚举：列表是当下系统里的显卡
+    g_st.gpu_adapters = plugin.GpuAdapters(true);
+    SendMessageW(cbo, CB_RESETCONTENT, 0, 0);
+    int n = (int)g_st.gpu_adapters.size();
+    if (n > CTopListWindow::kCmdGpuMax) n = CTopListWindow::kCmdGpuMax;
+    for (int i = 0; i < n; i++)
+        SendMessageW(cbo, CB_ADDSTRING, 0, (LPARAM)g_st.gpu_adapters[i].name.c_str());
+    SendMessageW(cbo, CB_ADDSTRING, 0, (LPARAM)TR(L"全部 GPU"));
+    // 光标 = 那扇窗当前的键（未设置 / 失效按解析结果）。按活窗数判单窗：
+    // 刚关掉的窗要等下一拍才收走，按对象数会数到它
+    auto& mgr = WindowManager::Instance();
+    int count = mgr.LiveCount();
+    int cur = n;                                  // 默认停在「全部 GPU」
+    g_st.gpu_sel_orig = kGpuAdapterAll;
+    if (auto* w = mgr.OnlyLive()) {
+        std::wstring norm;
+        int idx = ResolveGpuSelection(g_st.gpu_adapters, w->m_cfg.gpu, &norm);
+        if (idx >= 0) cur = idx;
+        g_st.gpu_sel_orig = (idx >= 0) ? g_st.gpu_adapters[idx].key
+                                       : std::wstring(kGpuAdapterAll);
+    }
+    SendMessageW(cbo, CB_SETCURSEL, cur, 0);
+    // 启用条件：单个悬浮窗 + 硬件显卡 ≥2 块（单卡机器切换没有意义，
+    // 悬浮窗上也不显示切换控件）
+    g_st.gpu_cbo_enabled = (count == 1 && n >= 2);
+    EnableWindow(cbo, g_st.gpu_cbo_enabled);
+    const wchar_t* text = L"";
+    if (count == 0)
+        text = TR(L"打开悬浮窗后可在此切换显卡");
+    else if (count > 1)
+        text = TR(L"多个悬浮窗时，请在对应悬浮窗上右键切换显卡");
+    SetWindowTextW(hint, text);
+}
+
 // ---- 布局与控件创建 ----
 void PtCreateControls(HWND hwnd) {
     CProcessTopPlugin& plugin = CProcessTopPlugin::Instance();
@@ -487,7 +536,9 @@ void PtCreateControls(HWND hwnd) {
     if (g_st.engtypes.size() > 16) g_st.engtypes.resize(16);
     g_st.eng_rows = (int)g_st.engtypes.size();
     int eng_area = std::max(1, g_st.eng_rows) * Sc(20) + (ggrade == GpuGrade::G3 ? Sc(20) : 0);
-    int gpu_h = Sc(24) + eng_area + Sc(30);
+    // 「显示显卡」一行（多显卡；G3 没有这个维度不建）+ 其下独占一行的提示
+    int gpu_row = (ggrade == GpuGrade::G3) ? 0 : Sc(26) + Sc(20);
+    int gpu_h = Sc(24) + gpu_row + eng_area + Sc(30);
     PtGroup(hwnd, TR(L"GPU"), M, y, GW, gpu_h);
     {
         int iy = y + Sc(24);
@@ -503,6 +554,21 @@ void PtCreateControls(HWND hwnd) {
             HWND rl = PtLabel(hwnd, reason, M + Sc(12), iy, GW - Sc(24), Sc(20));
             PtFont(rl);
         } else {
+            // 显示哪块显卡（多显卡）：仅单个悬浮窗时启用可改，多个悬浮窗
+            // 时禁用并提示（PtFillGpuAdapter）。提示独占下拉框下面一行——
+            // 放在下拉框右边时默认宽度下连中文都放不下（2026-12-11 实测截成
+            // 「…右键切」），英文更长；整行宽度够宽，锚点自动判为跟随拉伸
+            iy += gpu_row;
+            int ay = y + Sc(24);
+            PtFont(PtLabel(hwnd, TR(L"显示显卡"), M + Sc(12), ay + Sc(4), Sc(72), Sc(20)));
+            HWND gc = PtCombo(hwnd, IDC_GPU_ADAPTER_CBO, M + Sc(90), ay, Sc(300));
+            PtFont(gc);
+            HWND gh = CreateWindowW(L"STATIC", L"",
+                WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+                M + Sc(12), ay + Sc(27), GW - Sc(24), Sc(18), hwnd,
+                (HMENU)(INT_PTR)IDC_GPU_ADAPTER_HINT, nullptr, nullptr);
+            PtFont(gh);
+            PtFillGpuAdapter(hwnd);
             for (int i = 0; i < g_st.eng_rows; i++) {
                 HWND chk = CreateWindowW(L"BUTTON", g_st.engtypes[i].c_str(),
                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
@@ -521,15 +587,15 @@ void PtCreateControls(HWND hwnd) {
             // 预设按钮（右上）
             HWND p1 = CreateWindowW(L"BUTTON", TR(L"全部"),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                M + GW - Sc(300), y + Sc(24), Sc(84), Sc(24), hwnd,
+                M + GW - Sc(300), y + Sc(24) + gpu_row, Sc(84), Sc(24), hwnd,
                 (HMENU)(INT_PTR)IDC_PRESET_ALL, nullptr, nullptr);
             HWND p2 = CreateWindowW(L"BUTTON", TR(L"3D"),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                M + GW - Sc(210), y + Sc(24), Sc(84), Sc(24), hwnd,
+                M + GW - Sc(210), y + Sc(24) + gpu_row, Sc(84), Sc(24), hwnd,
                 (HMENU)(INT_PTR)IDC_PRESET_D3D, nullptr, nullptr);
             HWND p3 = CreateWindowW(L"BUTTON", TR(L"计算"),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                M + GW - Sc(120), y + Sc(24), Sc(84), Sc(24), hwnd,
+                M + GW - Sc(120), y + Sc(24) + gpu_row, Sc(84), Sc(24), hwnd,
                 (HMENU)(INT_PTR)IDC_PRESET_COMPUTE, nullptr, nullptr);
             PtFont(p1); PtFont(p2); PtFont(p3);
             // 口径说明（2026-10-26 用户反馈修正：求和会叠成 100%，改为
@@ -896,6 +962,17 @@ void PtOnOk(HWND hwnd) {
     // 生效管线：口径 → 窗口形态（M6）→ 定时器 → 语言 → 立即落盘
     plugin.ApplySettingsToCollectors();
     plugin.ApplyWindowMode();   // popup_mode/multi_window/default_metric 生效
+    // 显示哪块显卡（仅单窗时下拉启用）：选中项变了 → 应用到那扇窗。
+    // 放在 ApplyWindowMode 之后——多窗收敛只动第 2 扇起的窗，单窗那扇不变
+    if (g_st.gpu_cbo_enabled && IsWindow(GetDlgItem(hwnd, IDC_GPU_ADAPTER_CBO))) {
+        int gcur = PtCboSel(hwnd, IDC_GPU_ADAPTER_CBO);
+        int gn = (int)g_st.gpu_adapters.size();
+        if (gcur >= 0) {
+            std::wstring gkey = (gcur < gn) ? g_st.gpu_adapters[gcur].key
+                                            : std::wstring(kGpuAdapterAll);
+            if (gkey != g_st.gpu_sel_orig) plugin.ApplyWindowGpu(gkey);
+        }
+    }
     // 置顶切换链（方案② §3.4，右键 365 同款）：放 ApplyWindowMode 之后
     // ——出现方式若同时改到常驻，ShowGroupAt 首显已按新键落层，此处幂等
     if (st.popup_topmost != old_topmost) plugin.ApplyTopmostChange();

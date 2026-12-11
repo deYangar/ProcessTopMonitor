@@ -63,6 +63,11 @@ public:
     void ForEach(std::function<void(CTopListWindow&, int idx)> fn);  // UI 线程遍历
     CTopListWindow* At(int idx);
     int Count() const { return (int)m_windows.size(); }
+    // 活着的窗口数（已销毁、等 ReclaimDead 收尸的不算）。悬浮窗关闭是异步的
+    //（WM_CLOSE → 对象留到下一拍才收走）：按 Count() 判「只有一扇窗」会在
+    // 这个窗口期里数到死窗——设置页「显示哪块显卡」按活窗判
+    int LiveCount() const;
+    CTopListWindow* OnlyLive();   // 恰好一扇活窗时返回它，否则 nullptr
     std::vector<WindowCfg> CollectConfigs() const;   // 持久化时读（含隐藏窗）
     // 指标绑定位集（bit per MetricKind）：M6 §4.2.5 语义修正——「存在」
     // （配置内）窗口并集，hover 隐藏 ≠ 关闭，采集保持预热

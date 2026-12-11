@@ -971,6 +971,18 @@ void CProcessTopPlugin::ApplyGpuScope(const GpuScopeConfig& cfg) {
     m_gpu.Configure(cfg);
 }
 
+// ---- 显卡清单（多显卡切换，UI 线程）----
+
+std::vector<GpuAdapterInfo> CProcessTopPlugin::GpuAdapters(bool refresh) {
+    return refresh ? m_gpu.RefreshAdapters() : m_gpu.Adapters();
+}
+
+void CProcessTopPlugin::ApplyWindowGpu(const std::wstring& key) {
+    // 只认单窗（活着的）：多窗时每窗各选各的卡，入口在各自的悬浮窗上；
+    // 刚关掉、等收尸的窗不算
+    if (auto* w = WindowManager::Instance().OnlyLive()) w->SetGpuKey(key);
+}
+
 // ============================================================
 // hover 状态机 + pin（M6 §4.3.2/§4.3.3，照抄 PNM :1305-1400 全语义，
 // popup→group 替换）

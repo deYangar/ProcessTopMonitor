@@ -743,9 +743,11 @@ LRESULT CTopListWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(m_hwnd, &pt);
-            // 指标区手型：可点击切换（仅单窗模式，M6 §4.1.2）
+            // 指标区手型：可点击切换（仅单窗模式，M6 §4.1.2）；显卡切换
+            // 控件手型（单窗 / 多窗都可点——切的是本窗的子视图）
             bool hand = !CProcessTopPlugin::Instance().m_settings.multi_window
                         && PtInRect(&m_rc_metric, pt);
+            hand = hand || (GpuSwitchVisible() && PtInRect(&m_rc_gpu_switch, pt));
             SetCursor(LoadCursor(nullptr, hand ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
@@ -795,6 +797,9 @@ LRESULT CTopListWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (top)   return HTTOP;
             return HTBOTTOM;
         }
+        // 显卡切换控件：头部条上让出 HTCAPTION（点击是弹菜单不是拖窗，
+        // 与指标区同款处理）
+        if (GpuSwitchVisible() && PtInRect(&m_rc_gpu_switch, pt)) return HTCLIENT;
         bool multi = CProcessTopPlugin::Instance().m_settings.multi_window;
         if (PtInRect(&m_rc_header, pt) && (multi || !PtInRect(&m_rc_metric, pt)))
             return HTCAPTION;
@@ -802,10 +807,16 @@ LRESULT CTopListWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_LBUTTONDOWN: {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        // 显卡切换控件：弹显卡列表（单窗 / 多窗都可点）
+        if (GpuSwitchVisible() && PtInRect(&m_rc_gpu_switch, pt)) {
+            ClientToScreen(m_hwnd, &pt);
+            ShowGpuSwitchMenu(pt);
+            return 0;
+        }
         // 指标区点击 = 切下一指标（循环，与滚轮同调 SetKind；仅单窗
         // 模式，M6 §4.1.3：多窗每窗固定指标不可切换）
         if (!CProcessTopPlugin::Instance().m_settings.multi_window) {
-            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
             if (PtInRect(&m_rc_metric, pt)) CycleKind(1);
         }
         return 0;
@@ -945,6 +956,17 @@ LRESULT CTopListWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             // 仍置位）→ 模态期间 HoverTick 早退，悬浮窗冻结不闪收
             //（173786a 菜单守卫免费搭车）
             PtShowOptionsDialog(m_hwnd);
+        } else if (id == kCmdGpuAll ||
+                   (id > kCmdGpuAll && id <= kCmdGpuFirst + kCmdGpuMax)) {
+            // 显卡切换（单选，选完即走，不用重开菜单）：700 = 全部 GPU，
+            // 701+N = 清单第 N 块
+            if (id == kCmdGpuAll) {
+                SetGpuKey(kGpuAdapterAll);
+            } else {
+                int idx = id - kCmdGpuFirst;
+                if (idx >= 0 && idx < (int)m_gpu_adapters.size())
+                    SetGpuKey(m_gpu_adapters[idx].key);
+            }
         }
         // GPU 口径菜单（400 全部 / 410+N 引擎 toggle / 500 截断开关）由
         // BuildContextMenu 直接处理（toggle 后需重开菜单刷新勾选态）
@@ -1005,6 +1027,112 @@ void CTopListWindow::CycleKind(int step) {
 }
 
 // ============================================================
+// 多显卡切换（2026-12-11）：头部条右上角的显卡切换控件
+// ============================================================
+
+bool CTopListWindow::GpuSwitchVisible() const {
+    // GPU / 显存视图、硬件显卡 ≥2 块才显示（单卡机器头部条与改动前一致）
+    if (m_kind != MetricKind::Gpu && m_kind != MetricKind::Vram) return false;
+    if (m_gpu_grade == GpuGrade::G3) return false;
+    return m_gpu_adapters.size() >= 2;
+}
+
+void CTopListWindow::SyncGpuAdapters() {
+    if (m_kind != MetricKind::Gpu && m_kind != MetricKind::Vram) return;
+    auto& plugin = CProcessTopPlugin::Instance();
+    // 清单代数变了才重新拷贝（省掉每拍的锁内拷贝）。先读代数再取清单：
+    // 中间又变一次只是多拷一遍，不会漏
+    uint32_t gen = plugin.GpuAdapterGeneration();
+    if (gen != m_gpu_adp_gen) {
+        m_gpu_adp_gen = gen;
+        m_gpu_adapters = plugin.GpuAdapters(false);
+    }
+    // 清单还没就位（采集没在跑 / 上次枚举失败）：本窗要看显卡，替它枚举
+    // 一次。失败后 5 秒内不重试。G3 档没有这个维度
+    ULONGLONG now = GetTickCount64();
+    if (m_gpu_adapters.empty() && m_gpu_grade != GpuGrade::G3 &&
+        now - m_gpu_enum_retry_tick >= 5000) {
+        m_gpu_enum_retry_tick = now;
+        m_gpu_adapters = plugin.GpuAdapters(true);
+        m_gpu_adp_gen = plugin.GpuAdapterGeneration();
+    }
+    // 本窗选中下标。配置键未规范化（旧配置无键）或已失效（卡拔了）时
+    // 回写新键并标脏——下次落盘就是稳定的值
+    std::wstring norm;
+    m_gpu_sel = ResolveGpuSelection(m_gpu_adapters, m_cfg.gpu, &norm);
+    if (!norm.empty() && norm != m_cfg.gpu) {
+        m_cfg.gpu = norm;
+        plugin.m_settings_dirty = true;
+    }
+}
+
+void CTopListWindow::RefreshGpuAdaptersNow() {
+    // 弹菜单前同步重枚举（一整轮 0.053 ms）：列表一定是当下系统里的显卡
+    auto& plugin = CProcessTopPlugin::Instance();
+    m_gpu_adapters = plugin.GpuAdapters(true);
+    m_gpu_adp_gen = plugin.GpuAdapterGeneration();
+    m_gpu_enum_retry_tick = GetTickCount64();
+    std::wstring norm;
+    m_gpu_sel = ResolveGpuSelection(m_gpu_adapters, m_cfg.gpu, &norm);
+}
+
+const GpuAdapterSnap* CTopListWindow::SelectedGpuSnap(const MetricsSnapshot& snap) const {
+    if (m_gpu_sel < 0 || m_gpu_sel >= (int)m_gpu_adapters.size()) return nullptr;
+    // 按 LUID 在快照的每卡视图里找，不按下标：清单重枚举后窗口手里的
+    // 清单可能比快照新一拍，下标会指到别的卡
+    LUID luid = m_gpu_adapters[m_gpu_sel].luid;
+    for (auto& s : snap.gpus)
+        if (PtLuidEq(s.luid, luid)) return &s;
+    return nullptr;   // 该卡不在本拍快照里（刚被拔 / 清单刚变）：退回全部
+}
+
+void CTopListWindow::ShowGpuSwitchMenu(POINT screen_pt) {
+    RefreshGpuAdaptersNow();
+    if (m_gpu_adapters.empty()) return;
+    // 菜单守卫同 BuildContextMenu：模态期间 HoverTick 早退（纯 hover 态
+    // 鼠标移向菜单不触发离开收窗）、Reposition 冻结
+    struct MenuOpenGuard {
+        ~MenuOpenGuard() { CProcessTopPlugin::Instance().m_menu_open = false; }
+    } menu_open_guard;
+    CProcessTopPlugin::Instance().m_menu_open = true;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    int n = (int)m_gpu_adapters.size();
+    if (n > kCmdGpuMax) n = kCmdGpuMax;
+    for (int i = 0; i < n; i++)
+        AppendMenuW(menu, MF_STRING | (i == m_gpu_sel ? MF_CHECKED : 0),
+                    kCmdGpuFirst + i, m_gpu_adapters[i].name.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (m_gpu_sel < 0 ? MF_CHECKED : 0),
+                kCmdGpuAll, TR(L"全部 GPU"));
+    SetForegroundWindow(m_hwnd);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                             screen_pt.x, screen_pt.y, 0, m_hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd) HandleMessage(WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+    // 菜单留下的 hover 状态复位
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CTopListWindow::SetGpuKey(const std::wstring& key) {
+    // 规范化成正式键（all 原样）；清单为空时无卡可选，原样保留
+    std::wstring norm;
+    ResolveGpuSelection(m_gpu_adapters, key, &norm);
+    std::wstring want = norm.empty() ? key : norm;
+    if (want == m_cfg.gpu) return;
+    m_cfg.gpu = want;
+    CProcessTopPlugin::Instance().m_settings_dirty = true;
+    // 同拍重灌（问题②治本同款）：行集与摘要立即按新选中的卡切换——
+    // 所有卡的数据每拍都在采，切换没有冷启动
+    MetricsSnapshot snap;
+    bool valid = false;
+    CProcessTopPlugin::Instance().CopySnapshot(snap, valid);
+    ApplySnapshotForCurrentView(snap);
+    RecalcAndRepaint(true);
+}
+
+// ============================================================
 // context menu (指标 / IO 视图 / GPU 口径 / 关闭)
 // ============================================================
 
@@ -1021,6 +1149,9 @@ void CTopListWindow::BuildContextMenu(POINT pt) {
 
     // GPU 口径 toggle 后要重开菜单刷新勾选态（多选交互）；
     // 其余命令一次即走。
+    // 右键不频繁：显卡视图先把清单重枚举一次，切换子菜单里是新列表
+    if ((m_kind == MetricKind::Gpu || m_kind == MetricKind::Vram) && !m_preview)
+        RefreshGpuAdaptersNow();
     for (;;) {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
@@ -1081,6 +1212,20 @@ void CTopListWindow::BuildContextMenu(POINT pt) {
                         TR(L"口径：每个进程取最忙引擎"));
             AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, TR(L"GPU 口径"));
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+        // 显卡切换子菜单（多显卡，GPU / 显存视图）：与头部条控件等价的
+        // 入口——头部名称被截断时在这里看全名，键盘也能到达
+        if (GpuSwitchVisible()) {
+            HMENU sub = CreatePopupMenu();
+            int n = (int)m_gpu_adapters.size();
+            if (n > kCmdGpuMax) n = kCmdGpuMax;
+            for (int i = 0; i < n; i++)
+                AppendMenuW(sub, MF_STRING | (i == m_gpu_sel ? MF_CHECKED : 0),
+                            kCmdGpuFirst + i, m_gpu_adapters[i].name.c_str());
+            AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(sub, MF_STRING | (m_gpu_sel < 0 ? MF_CHECKED : 0),
+                        kCmdGpuAll, TR(L"全部 GPU"));
+            AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, TR(L"切换显卡"));
         }
         // 行数（每窗独立，恒显；M6 §4.6）。§5.2⑦（D2=A）：勾选态按
         // CalcVisibleRows——自定义高度下反推值非 5/10/15 时全不勾（如实）
@@ -1869,12 +2014,16 @@ void CTopListWindow::ApplySnapshotForCurrentView(const MetricsSnapshot& snap) {
     m_io_read_total = snap.io_read_total_bps;
     m_io_write_total = snap.io_write_total_bps;
     m_io_grade = snap.io_grade;
-    m_gpu_total = snap.gpu_total_pct;
-    m_gpu_total_valid = snap.gpu_total_valid;
-    m_vram_sys_ded = snap.vram_sys_dedicated;
-    m_vram_sys_shared = snap.vram_sys_shared;
-    m_vram_sys_valid = snap.vram_sys_valid;
     m_gpu_grade = snap.gpu_grade;
+    // 显卡清单同步 + 本窗选中下标（先更新档位：G3 档没有这个维度）
+    SyncGpuAdapters();
+    // 选中某块卡时摘要用该卡的，选「全部 GPU」用顶层汇总
+    const GpuAdapterSnap* sel = SelectedGpuSnap(snap);
+    m_gpu_total = sel ? sel->total_util_pct : snap.gpu_total_pct;
+    m_gpu_total_valid = snap.gpu_total_valid;
+    m_vram_sys_ded = sel ? sel->sys_dedicated : snap.vram_sys_dedicated;
+    m_vram_sys_shared = sel ? sel->sys_shared : snap.vram_sys_shared;
+    m_vram_sys_valid = snap.vram_sys_valid;
     m_gpu_reason = snap.gpu_reason;
     if (!snap.gpu_engtypes.empty() || m_gpu_engtypes.empty())
         m_gpu_engtypes = snap.gpu_engtypes;   // PDH 关闭期保留旧列表供菜单显示
@@ -1913,8 +2062,8 @@ void CTopListWindow::ApplySnapshotForCurrentView(const MetricsSnapshot& snap) {
              : (m_io_view == 2) ? &snap.io_write : &snap.io;
         break;
     }
-    case MetricKind::Gpu: view = &snap.gpu; break;
-    case MetricKind::Vram: view = &snap.vram; break;
+    case MetricKind::Gpu: view = sel ? &sel->gpu : &snap.gpu; break;
+    case MetricKind::Vram: view = sel ? &sel->vram : &snap.vram; break;
     // CPU 视图形态自适应（合并方案 §3）：核型分列时行集走 cpu_pe
     // （max(P,E) 排序，双列值由行内 passthrough 带出）；否则纯总量行
     // （NtQSI 口径恒可用——含 D2 回退/预热骨架：想要核型但数据未就绪
@@ -2069,6 +2218,11 @@ void CTopListWindow::LoadDemoSnapshot(int kind) {
     m_io_view = 0;
     m_io_grade = FileIoGrade::A;   // 正常档：黄警/灰说明状态行全不出
     m_gpu_grade = GpuGrade::G1;
+    // 多显卡：预览也演示头部条的切换控件（默认选清单第一块；预览实例
+    // 交互全短路，控件只读展示）
+    m_gpu_adapters = CProcessTopPlugin::Instance().GpuAdapters(true);
+    m_gpu_adp_gen = CProcessTopPlugin::Instance().GpuAdapterGeneration();
+    m_gpu_sel = m_gpu_adapters.size() >= 2 ? 0 : -1;
     m_gpu_reason.clear();
     m_gpu_total = 37.5;
     m_gpu_total_valid = true;
@@ -2386,8 +2540,10 @@ void CTopListWindow::DrawHeader(HDC hdc, int w, int y) {
     // 分支在 C3 设置项就绪后接入）
     m_rc_metric = { PADDING, y, x + sz_cr.cx, y + HEADER_H };
 
-    // ---- 右：传感器摘要（CPU=温度+频率；GPU/显存=GPU 温度；非零才显示，
-    // sensor_summary=false 不画；M6 §4.1.2 从摘要行挪入头部条右端）----
+    // ---- 右：显卡切换控件（多显卡时）+ 传感器摘要（CPU=温度+频率；
+    // GPU/显存=GPU 温度；非零才显示，sensor_summary=false 不画；M6 §4.1.2
+    // 从摘要行挪入头部条右端）----
+    const bool gpu_switch = GpuSwitchVisible();
     wchar_t sensor[48] = L"";
     if (CProcessTopPlugin::Instance().m_settings.sensor_summary) {
         wchar_t seg[32];
@@ -2408,21 +2564,100 @@ void CTopListWindow::DrawHeader(HDC hdc, int w, int y) {
                 wcscat_s(sensor, 48, seg);
             }
         } else if (m_kind == MetricKind::Gpu || m_kind == MetricKind::Vram) {
-            if (m_tm_gpu_temp > 0) {
+            // 多显卡时宿主只报一块卡的温度（硬件监控库规则：NVIDIA 优先，
+            // 取第一块）：只有选中的正是那块卡才显示，否则张冠李戴。
+            // 单卡机器照显（只可能是它）；选「全部 GPU」不显示
+            bool temp_belongs = !gpu_switch;
+            if (!temp_belongs) {
+                int owner = TmGpuTempOwnerAdapter(m_gpu_adapters);
+                temp_belongs = (owner >= 0 && m_gpu_sel == owner);
+            }
+            if (temp_belongs && m_tm_gpu_temp > 0) {
                 swprintf_s(seg, 32, L"%d\x00b0C", m_tm_gpu_temp);
                 wcscat_s(sensor, 48, seg);
             }
         }
         // 内存/磁盘维度无对应传感器：不显示（温度与维度无关反而误导）
     }
+    int right = w - PADDING;                 // 头部条右端内容边界
+    if (gpu_switch) {
+        // 量传感器文本宽，交给控件决定「挤不下时谁让位」
+        SIZE sz_sensor{};
+        HFONT hOldS = (HFONT)SelectObject(hdc, m_font_small);
+        if (sensor[0]) GetTextExtentPoint32W(hdc, sensor, (int)wcslen(sensor), &sz_sensor);
+        SelectObject(hdc, hOldS);
+        bool show_sensor = sensor[0] != 0;
+        int sensor_gap = (int)(6 * m_dpi_scale);
+        right = DrawGpuSwitch(hdc, w, y,
+                              show_sensor ? sz_sensor.cx + sensor_gap * 2 : 0, &show_sensor);
+        if (!show_sensor) sensor[0] = 0;
+    }
     if (sensor[0]) {
         SetTextColor(hdc, dim);
-        RECT rs = { PADDING, y, w - PADDING, y + HEADER_H };
+        RECT rs = { PADDING, y, right, y + HEADER_H };
         InflateRect(&rs, -(int)(8 * m_dpi_scale), 0);
         DrawTextW(hdc, sensor, -1, &rs,
                   DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
     SelectObject(hdc, hOld);
+}
+
+// 头部条右上角的显卡切换控件：本窗选中的显卡名 + 自绘小三角（不依赖
+// 字体里有没有下拉箭头字形）。名称贴着三角、保留开头（厂商在前，
+// 「NVIDIA GeForce RTX…」），完整名称在菜单里。空间紧张时先把名称压到
+// 下限（48px），再挤不下传感器让位。m_rc_gpu_switch 记整条高度便于点击。
+// sensor_w = 传感器文本 + 两侧间距（0 = 没有传感器）；*show_sensor 带回
+// 传感器是否还放得下。返回传感器摘要的右边界
+int CTopListWindow::DrawGpuSwitch(HDC hdc, int w, int y, int sensor_w, bool* show_sensor) {
+    const wchar_t* text = TR(L"全部 GPU");
+    if (m_gpu_sel >= 0 && m_gpu_sel < (int)m_gpu_adapters.size())
+        text = m_gpu_adapters[m_gpu_sel].name.c_str();
+    const int gap = (int)(6 * m_dpi_scale);
+    const int arrow_w = std::max(5, (int)(7 * m_dpi_scale));
+    const int arrow_h = std::max(3, (int)(4 * m_dpi_scale));
+    const int min_text = (int)(48 * m_dpi_scale);    // 名称下限：约 5 个字符
+    const int right = w - PADDING;
+
+    HFONT hOld = (HFONT)SelectObject(hdc, m_font_small);
+    SIZE sz{};
+    GetTextExtentPoint32W(hdc, text, (int)wcslen(text), &sz);
+    const int avail = right - (m_rc_metric.right + gap);   // 指标区右侧可用宽
+    const int text_full = (int)sz.cx;
+    int ctrl_w = text_full + gap + arrow_w;                 // 理想宽：名称全显
+    const int ctrl_min = std::min(text_full, min_text) + gap + arrow_w;
+    if (ctrl_w + sensor_w > avail) {
+        // 挤不下：名称先让（压到下限为止），还挤不下传感器让位
+        if (ctrl_min + sensor_w <= avail) {
+            ctrl_w = std::max(ctrl_min, avail - sensor_w);
+        } else {
+            ctrl_w = std::min(ctrl_w, std::max(ctrl_min, avail));
+            if (show_sensor) *show_sensor = false;
+        }
+    }
+    m_rc_gpu_switch = { right - ctrl_w, y, right, y + HEADER_H };
+
+    const int text_right = right - arrow_w - gap;        // 名称右端（贴三角）
+    const int text_w = std::min(text_full,
+                                std::max(0, text_right - (int)m_rc_gpu_switch.left));
+    SetTextColor(hdc, GetTextColor());
+    RECT rn = { text_right - text_w, y, text_right, y + HEADER_H };
+    DrawTextW(hdc, text, -1, &rn, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    // 自绘小三角：垂直居中，指向下
+    COLORREF dim = UseTextTheme() ? RGB(150, 150, 150) : RGB(110, 110, 110);
+    POINT tri[3];
+    tri[0] = { right - arrow_w, y + (HEADER_H - arrow_h) / 2 };
+    tri[1] = { right, y + (HEADER_H - arrow_h) / 2 };
+    tri[2] = { right - arrow_w / 2 - (arrow_w % 2), y + (HEADER_H + arrow_h) / 2 };
+    HPEN hOldPen = (HPEN)SelectObject(hdc, GetStockObject(NULL_PEN));
+    HBRUSH hOldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(DC_BRUSH));
+    COLORREF old_brush = SetDCBrushColor(hdc, dim);
+    Polygon(hdc, tri, 3);
+    SetDCBrushColor(hdc, old_brush);
+    SelectObject(hdc, hOldBrush);
+    SelectObject(hdc, hOldPen);
+    SelectObject(hdc, hOld);
+    return m_rc_gpu_switch.left - gap;
 }
 
 void CTopListWindow::DrawSummary(HDC hdc, int w, int y) {

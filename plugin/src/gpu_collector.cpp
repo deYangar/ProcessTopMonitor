@@ -853,7 +853,10 @@ std::vector<GpuAdapterInfo> GpuCollector::RefreshAdapters() {
     // 枚举调用失败：保留旧清单（可能是瞬时失败，清了控件会闪没）；
     // 成功但为空：这台机器上确实没有硬件渲染适配器了（卡拔光 / 只剩
     // 软件渲染器），如实清空
-    if (enum_ok) m_adapters = std::move(list);
+    if (enum_ok) {
+        m_adapters = std::move(list);
+        m_adp_generation.fetch_add(1);   // tick 与 UI 并发替换也不丢通知
+    }
     return m_adapters;
 }
 

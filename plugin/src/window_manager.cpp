@@ -730,6 +730,23 @@ void WindowManager::RecomputeBoundMask() {
     m_bound_mask.store(mask, std::memory_order_relaxed);
 }
 
+int WindowManager::LiveCount() const {
+    int n = 0;
+    for (auto& w : m_windows)
+        if (w->GetHwnd() && IsWindow(w->GetHwnd())) n++;
+    return n;
+}
+
+CTopListWindow* WindowManager::OnlyLive() {
+    CTopListWindow* live = nullptr;
+    for (auto& w : m_windows) {
+        if (!w->GetHwnd() || !IsWindow(w->GetHwnd())) continue;
+        if (live) return nullptr;     // 不止一扇
+        live = w.get();
+    }
+    return live;
+}
+
 void WindowManager::ReclaimDead() {
     bool any_dead = false;
     for (auto& w : m_windows) {

@@ -147,6 +147,9 @@ public:
     // 清单外的 LUID）与 UI 线程（弹菜单前）都会调：D3DKMT 调用在锁外做。
     // 枚举调用失败时保留旧清单（可能是瞬时失败）；枚举成功但为空才清空
     std::vector<GpuAdapterInfo> RefreshAdapters();
+    // 清单代数：每次替换清单 +1。窗口层记住上次看到的代数，变了才重新
+    // 拷贝清单（省掉每拍的锁内拷贝）
+    uint32_t AdapterGeneration() const { return m_adp_generation.load(); }
 
 private:
     // tick 线程私有：本拍的清单 LUID 快照与节流重枚举（Tick 内调）
@@ -182,6 +185,7 @@ private:
     // 采集启停——EnsureStopped 不清（隐藏窗还要画切换控件）
     mutable std::mutex m_adp_mutex;
     std::vector<GpuAdapterInfo> m_adapters;
+    std::atomic<uint32_t> m_adp_generation{ 0 };
     // 上次枚举时刻（GetTickCount64）：tick 侧重枚举的节流基准。tick 线程
     // 写 / UI 线程也写，原子
     std::atomic<ULONGLONG> m_adp_enum_tick{ 0 };

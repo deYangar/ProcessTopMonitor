@@ -21,6 +21,7 @@
 #include <commctrl.h>   // TOOLTIPS_CLASSW（行级 tooltip，核型拆分 §5）
 #include <string>
 #include <vector>
+#include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
 #include "top_aggregator.h"
@@ -36,6 +37,12 @@ void PtSafeDestroyWindow(HWND hwnd);
 class CTopListWindow {
 public:
     static const int MAX_WINDOWS = 6;   // 方案 §6.3 上限
+    // 显卡切换的菜单命令 ID（WM_COMMAND 的 LOWORD）。显卡数量不设上限，
+    // 用独立号段：700 = 全部 GPU，701 + N = 清单第 N 块——不与
+    // 400 / 410+N（引擎口径）、600+（行数）相撞
+    static constexpr int kCmdGpuAll = 700;
+    static constexpr int kCmdGpuFirst = 701;
+    static constexpr int kCmdGpuMax = 1000;   // 菜单项上限（防御）
 
     CTopListWindow();
     ~CTopListWindow();
@@ -90,6 +97,10 @@ public:
     void SetAppearance(int color_mode, int effect, int opacity);
 
     int GetIoView() const { return m_io_view; }   // plugin syncs it into settings
+
+    // 切换本窗显示的显卡（多显卡）：key = 持久化键或 kGpuAdapterAll。
+    // 设置页下拉 / 右键菜单用——同拍重灌，标脏落盘
+    void SetGpuKey(const std::wstring& key);
 
     // 鼠标穿透（2026-11-10 方案四 §4.2，public：右键 366/设置面板 OK/
     // 取消还原均从窗口外逐窗调用）：内容窗 ex-style 读-改-写，即时生效；
@@ -193,6 +204,17 @@ private:
     HWND m_tip_hwnd = nullptr;
     int m_tip_row = -1;                 // 当前 tooltip 挂着的行号（-1 = 无）
 
+    // ---- 多显卡切换（2026-12-11）：头部条右上角的显卡切换控件 ----
+    // GPU / 显存视图、硬件显卡 ≥2 块时显示；点击弹显卡列表。
+    bool GpuSwitchVisible() const;
+    void SyncGpuAdapters();                     // 每拍：清单同步 + 本窗选中下标
+    void RefreshGpuAdaptersNow();               // 弹菜单前：同步重枚举
+    const GpuAdapterSnap* SelectedGpuSnap(const MetricsSnapshot& snap) const;
+    // 画头部条右上角的切换控件，返回传感器摘要的右边界。sensor_w = 传感器
+    // 文本 + 间距（0 = 无）；挤不下时 *show_sensor 带回 false（传感器让位）
+    int DrawGpuSwitch(HDC hdc, int w, int y, int sensor_w, bool* show_sensor);
+    void ShowGpuSwitchMenu(POINT screen_pt);    // 点击控件：弹显卡列表
+
     // ---- message handling ----
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -227,6 +249,13 @@ private:
     GpuGrade m_gpu_grade = GpuGrade::G3;
     std::wstring m_gpu_reason;
     std::vector<std::wstring> m_gpu_engtypes;   // 动态引擎列表（口径菜单）
+    // 多显卡切换（UI 线程私有）：显卡清单副本、上次同步时的清单代数、
+    // 本窗选中的清单下标（-1 = 全部 GPU）、控件矩形
+    std::vector<GpuAdapterInfo> m_gpu_adapters;
+    int m_gpu_sel = -1;
+    uint32_t m_gpu_adp_gen = 0;
+    ULONGLONG m_gpu_enum_retry_tick = 0;        // 清单枚举失败后的重试节流
+    RECT m_rc_gpu_switch = {};
     int m_tm_gpu_usage = -1;                    // 宿主整机 GPU（G3 摘要兜底）
     // 宿主传感器（M3-3 L0）：0 = TM 未采集 → 摘要行传感器段整体隐藏
     int m_tm_cpu_temp = 0, m_tm_gpu_temp = 0, m_tm_cpu_freq = 0;
