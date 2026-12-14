@@ -811,7 +811,7 @@ const wchar_t* CProcessTopPlugin::GetInfo(PluginInfoIndex i) {
     case TMI_DESCRIPTION: return L"Per-process CPU/memory/disk usage ranking";
     case TMI_AUTHOR: return L"deYangar";
     case TMI_COPYRIGHT: return L"GPL-3.0";   // 与 LICENSE / resource.rc 一致
-    case TMI_VERSION: return L"1.1.1";       // 发版时与 resource.rc 的版本四段同步
+    case TMI_VERSION: return L"1.2.0";       // 发版时与 resource.rc 的版本四段同步
     case TMI_URL: return L"https://github.com/deYangar/ProcessTopMonitor";
     default: return L"";
     }
